@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MemFabric_Hybrid is licensed under Mulan PSL v2.
+
+"""CPU reference and source-contract tests for the A5 SIMT offload kernels."""
+
+from pathlib import Path
+import random
+
+
+def lru_compact(topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru_slots, max_token):
+    """Reference for one request row of acc_offload_lru_compact_simt.cpp."""
+    capacity = len(slot_to_token)
+    if last_req_id != req_id:
+        slot_to_token[:] = [-1] * capacity
+        lru_slots[:] = list(range(capacity))
+        last_req_id = req_id
+
+    stable_prefix_len = min(max(stable_prefix_len, 0), max_token)
+    for slot, token in enumerate(slot_to_token):
+        if 0 <= token < max_token and token >= stable_prefix_len:
+            slot_to_token[slot] = -1
+
+    current_slots = [-1] * len(topk)
+    for pos, token in enumerate(topk):
+        if not 0 <= token < max_token:
+            continue
+        for slot in lru_slots:
+            if 0 <= slot < capacity and slot_to_token[slot] == token:
+                current_slots[pos] = slot
+                break
+
+    unique_misses = []
+    miss_positions = []
+    for pos, token in enumerate(topk):
+        if 0 <= token < max_token and current_slots[pos] < 0 and token not in unique_misses:
+            unique_misses.append(token)
+            miss_positions.append(pos)
+
+    miss_tokens = []
+    miss_slots = []
+    for token, pos in zip(unique_misses, miss_positions):
+        chosen = next((slot for slot in lru_slots if slot not in current_slots), None)
+        if chosen is None:
+            break
+        slot_to_token[chosen] = token
+        current_slots[pos] = chosen
+        miss_tokens.append(token)
+        miss_slots.append(chosen)
+
+    for pos, token in enumerate(topk):
+        if current_slots[pos] < 0:
+            for prior in range(pos):
+                if topk[prior] == token and current_slots[prior] >= 0:
+                    current_slots[pos] = current_slots[prior]
+                    break
+
+    assigned = set(miss_slots)
+    used = set(current_slots)
+
+    def category(slot):
+        if slot in assigned:
+            return 1
+        if slot in used:
+            return 2
+        return 0
+
+    lru_slots.sort(key=category)
+    return {
+        "last_req_id": last_req_id,
+        "current_slots": current_slots,
+        "miss_count": len(miss_tokens),
+        "miss_tokens": miss_tokens,
+        "miss_slots": miss_slots,
+        "slot_to_token": slot_to_token,
+        "lru_slots": lru_slots,
+    }
+
+
+def compute_addrs(miss_count, miss_tokens, miss_slots, block_table, block_size, token_size_k, token_size_v,
+                  gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, capacity):
+    """Reference for the packed [all K][all V] descriptor layout."""
+    valid = []
+    topk = len(miss_tokens[0]) if miss_tokens else 0
+    max_blocks = len(block_table[0]) if block_table else 0
+    for req, raw_count in enumerate(miss_count):
+        for idx in range(max(0, min(raw_count, topk))):
+            token = miss_tokens[req][idx]
+            slot = miss_slots[req][idx]
+            if token < 0 or slot < 0 or slot >= capacity or block_size <= 0:
+                continue
+            block_id, offset = divmod(token, block_size)
+            if block_id >= max_blocks or block_table[req][block_id] < 0:
+                continue
+            valid.append((req, token, slot, block_table[req][block_id], offset))
+
+    src_k, src_v, dst_k, dst_v, size_k, size_v = [], [], [], [], [], []
+    for req, _token, slot, physical_block, offset in valid:
+        src_k.append(gvas_k_base + physical_block * block_size * token_size_k + offset * token_size_k)
+        src_v.append(gvas_v_base + physical_block * block_size * token_size_v + offset * token_size_v)
+        dst_k.append(addr_k_base + (req * capacity + slot) * token_size_k)
+        dst_v.append(addr_v_base + (req * capacity + slot) * token_size_v)
+        size_k.append(token_size_k)
+        size_v.append(token_size_v)
+    return src_k + src_v, dst_k + dst_v, size_k + size_v, len(valid) * 2
+
+
+def sparse_copy(memory, src_ptrs, dst_ptrs, lengths):
+    for src, dst, length in zip(src_ptrs, dst_ptrs, lengths):
+        memory[dst:dst + length] = memory[src:src + length]
+
+
+def legacy_lru_compact(topk, stable_prefix_len, slot_to_token, lru_slots, max_token):
+    """Behavioral model of the original AIV kernel for unique valid top-k."""
+    current = [-1] * len(topk)
+    hits, evictable = [], []
+    position = {token: pos for pos, token in enumerate(topk)}
+    for slot in lru_slots:
+        token = slot_to_token[slot]
+        if 0 <= token < max_token and token >= stable_prefix_len:
+            slot_to_token[slot] = -1
+            token = -1
+        if token in position:
+            current[position[token]] = slot
+            hits.append(slot)
+        else:
+            evictable.append(slot)
+    misses = [(token, pos) for pos, token in enumerate(topk) if current[pos] < 0]
+    assign_count = min(len(misses), len(evictable))
+    miss_tokens, miss_slots = [], []
+    for idx in range(assign_count):
+        token, pos = misses[idx]
+        slot = evictable[idx]
+        slot_to_token[slot] = token
+        current[pos] = slot
+        miss_tokens.append(token)
+        miss_slots.append(slot)
+    lru_slots[:] = evictable[assign_count:] + miss_slots + hits
+    return current, miss_tokens, miss_slots, slot_to_token, lru_slots
+
+
+def test_lru_hit_miss_and_recency_update():
+    result = lru_compact(
+        topk=[3, 6, 1], req_id=10, last_req_id=10, stable_prefix_len=100,
+        slot_to_token=[1, 3, 5, -1], lru_slots=[0, 1, 2, 3], max_token=128,
+    )
+    assert result["current_slots"] == [1, 2, 0]
+    assert result["miss_tokens"] == [6]
+    assert result["miss_slots"] == [2]
+    assert result["slot_to_token"] == [1, 3, 6, -1]
+    assert result["lru_slots"] == [3, 2, 0, 1]
+
+
+def test_lru_reset_stable_prefix_and_duplicate_topk():
+    reset = lru_compact(
+        topk=[4, 4], req_id=20, last_req_id=19, stable_prefix_len=8,
+        slot_to_token=[1, 4], lru_slots=[0, 1], max_token=32,
+    )
+    assert reset["last_req_id"] == 20
+    assert reset["miss_count"] == 1
+    assert reset["current_slots"] == [0, 0]
+    assert reset["slot_to_token"] == [4, -1]
+
+    invalidated = lru_compact(
+        topk=[3, 8], req_id=20, last_req_id=20, stable_prefix_len=8,
+        slot_to_token=[3, 8], lru_slots=[0, 1], max_token=32,
+    )
+    assert invalidated["current_slots"] == [0, 1]
+    assert invalidated["miss_tokens"] == [8]
+
+
+def test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk():
+    rng = random.Random(20260805)
+    for _ in range(200):
+        capacity, max_token = 8, 32
+        resident = rng.sample(range(max_token), capacity)
+        # Include empty slots in some cases while keeping resident tokens unique.
+        for slot in rng.sample(range(capacity), rng.randrange(4)):
+            resident[slot] = -1
+        lru = list(range(capacity))
+        rng.shuffle(lru)
+        topk = rng.sample(range(max_token), 6)
+        stable_prefix = rng.randrange(max_token + 1)
+
+        expected = legacy_lru_compact(
+            topk, stable_prefix, resident.copy(), lru.copy(), max_token)
+        actual = lru_compact(
+            topk, req_id=1, last_req_id=1, stable_prefix_len=stable_prefix,
+            slot_to_token=resident.copy(), lru_slots=lru.copy(), max_token=max_token,
+        )
+        assert actual["current_slots"] == expected[0]
+        assert actual["miss_tokens"] == expected[1]
+        assert actual["miss_slots"] == expected[2]
+        assert actual["slot_to_token"] == expected[3]
+        assert actual["lru_slots"] == expected[4]
+
+
+def test_address_generation_is_packed_and_filters_invalid_descriptors():
+    src, dst, sizes, count = compute_addrs(
+        miss_count=[2, 2], miss_tokens=[[5, -1], [3, 20]], miss_slots=[[2, 0], [1, 3]],
+        block_table=[[4, 7, 0, 0], [11, 12, 13, 14]], block_size=4,
+        token_size_k=8, token_size_v=16, gvas_k_base=1000, gvas_v_base=5000,
+        addr_k_base=10000, addr_v_base=20000, capacity=4,
+    )
+    # Valid descriptors are req0/token5 and req1/token3. req0/-1 and
+    # req1/token20 (block id out of range) are excluded.
+    assert src == [1000 + 7 * 32 + 8, 1000 + 11 * 32 + 24,
+                   5000 + 7 * 64 + 16, 5000 + 11 * 64 + 48]
+    assert dst == [10000 + 2 * 8, 10000 + 5 * 8,
+                   20000 + 2 * 16, 20000 + 5 * 16]
+    assert sizes == [8, 8, 16, 16]
+    assert count == 4
+
+
+def test_sparse_copy_handles_odd_task_count_and_unaligned_ranges():
+    memory = bytearray(range(64))
+    expected = bytearray(memory)
+    expected[32:37] = expected[1:6]
+    expected[40:48] = expected[8:16]
+    expected[50:53] = expected[20:23]
+    sparse_copy(memory, [1, 8, 20], [32, 40, 50], [5, 8, 3])
+    assert memory == expected
+
+
+def test_a5_build_selects_simt_sources_and_launch_shape():
+    repo = Path(__file__).resolve().parents[3]
+    install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
+    assert 'if [ "${ascend_version}" == "A5" ]' in install
+    assert "--enable-simt" in install
+    assert "--npu-arch=${simt_npu_arch}" in install
+
+    operators = repo / "src/acc_offload/csrc/operators"
+    for name in ("acc_offload_lru_compact_simt.cpp", "acc_offload_lru_resident_addrs_simt.cpp",
+                 "acc_offload_sparse_copy_simt.cpp"):
+        source = (operators / name).read_text(encoding="utf-8")
+        assert "threadIdx.x" in source
+        assert "blockIdx.x" in source
+        assert ", 0, stream>>>" in source
+
+
+if __name__ == "__main__":
+    # Keep the reference suite runnable on minimal build hosts that do not ship
+    # pytest; pytest will discover the same test_* functions in CI.
+    test_lru_hit_miss_and_recency_update()
+    test_lru_reset_stable_prefix_and_duplicate_topk()
+    test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
+    test_address_generation_is_packed_and_filters_invalid_descriptors()
+    test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
+    test_a5_build_selects_simt_sources_and_launch_shape()

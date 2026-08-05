@@ -345,22 +345,48 @@ function try_install_extend()
 
     cd ${script_dir}/../accoffload_operators
 
-    # Compile all AscendC operator TUs (sparse_copy + lru_compact + lru_addrs)
-    # into a single kernel shared library. If bisheng cannot link multiple TUs
-    # in one step, fall back to per-TU objects then link.
-    bisheng -x asc acc_offload_sparse_copy.cpp acc_offload_lru_compact.cpp \
-        acc_offload_lru_resident_addrs.cpp -fPIC -shared -g \
-        -o libmf_hybm_accoffload_kernel.so ${cce_param}
-    if [ $? -ne 0 ]; then
-        print "INFO" "bisheng multi-TU compile failed, trying per-TU objects + link."
-        bisheng -x asc acc_offload_sparse_copy.cpp -fPIC -c -g -o acc_offload_sparse_copy.o ${cce_param} && \
-        bisheng -x asc acc_offload_lru_compact.cpp -fPIC -c -g -o acc_offload_lru_compact.o ${cce_param} && \
-        bisheng -x asc acc_offload_lru_resident_addrs.cpp -fPIC -c -g -o acc_offload_lru_resident_addrs.o ${cce_param} && \
-        bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so \
-            acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
-        rm -f acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
+    # A5 provides native SIMT execution for irregular GM access. Keep the
+    # original AIV kernels as the A2/A3 compatibility path. The public symbols
+    # are identical, so the torch_npu adapter does not need an architecture
+    # specific build.
+    kernel_sources="acc_offload_sparse_copy.cpp acc_offload_lru_compact.cpp acc_offload_lru_resident_addrs.cpp"
+    kernel_compile_params="${cce_param}"
+    kernel_link_params=""
+    if [ "${ascend_version}" == "A5" ]; then
+        kernel_sources="acc_offload_sparse_copy_simt.cpp acc_offload_lru_compact_simt.cpp acc_offload_lru_resident_addrs_simt.cpp"
+        # Official CANN 9.x SIMT compilation uses dav-3510 for Ascend 950/Atlas
+        # 350. Allow internal toolchains to override the architecture string.
+        simt_npu_arch=${ASCEND_SIMT_NPU_ARCH:-dav-3510}
+        kernel_compile_params="--npu-arch=${simt_npu_arch} --enable-simt"
+        kernel_link_params="${kernel_compile_params}"
+        print "INFO" "building A5 SIMT accoffload kernels for ${simt_npu_arch}"
     fi
-    if [ $? -ne 0 ]; then
+
+    # Compile all operator TUs into one kernel shared library. If bisheng cannot
+    # link multiple TUs in one step, fall back to per-TU objects then link.
+    kernel_build_failed=0
+    bisheng -x asc ${kernel_sources} -fPIC -shared -g \
+        -o libmf_hybm_accoffload_kernel.so ${kernel_compile_params} || kernel_build_failed=1
+    if [ ${kernel_build_failed} -ne 0 ]; then
+        print "INFO" "bisheng multi-TU compile failed, trying per-TU objects + link."
+        kernel_objects=""
+        kernel_build_failed=0
+        for kernel_source in ${kernel_sources}; do
+            kernel_object=${kernel_source%.cpp}.o
+            bisheng -x asc ${kernel_source} -fPIC -c -g -o ${kernel_object} ${kernel_compile_params}
+            if [ $? -ne 0 ]; then
+                kernel_build_failed=1
+                break
+            fi
+            kernel_objects="${kernel_objects} ${kernel_object}"
+        done
+        if [ ${kernel_build_failed} -eq 0 ]; then
+            bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so ${kernel_objects} \
+                ${kernel_link_params} || kernel_build_failed=1
+        fi
+        rm -f ${kernel_objects}
+    fi
+    if [ ${kernel_build_failed} -ne 0 ]; then
         print "WARNING" "bisheng compile accoffload kernel TUs failed."
         rm -f libmf_hybm_accoffload_kernel.so
         return
@@ -422,7 +448,8 @@ function try_install_extend()
 
     \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so ${install_dir}//${pkg_arch}-${os1}/lib64
     rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
-        acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
+        acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
+        acc_offload_sparse_copy_simt.o acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o
     print "INFO" "install accoffload extend lib success"
 }
 
