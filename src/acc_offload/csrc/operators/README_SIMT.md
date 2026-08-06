@@ -38,11 +38,13 @@ MF_ACC_OFFLOAD_KERNEL_IMPL=simt_lru bash memfabric_hybrid-*.run ...
 MF_ACC_OFFLOAD_KERNEL_IMPL=simt_all bash memfabric_hybrid-*.run ...
 ```
 
-The installer writes a four-line manifest to
+The installer writes an architecture and per-operator manifest to
 `lib64/acc_offload_kernel_impl.info`, for example:
 
 ```text
 mode=simt_lru
+aiv_npu_arch=dav-c310
+simt_npu_arch=dav-3510
 lru_resident_compact=simt
 compute_lru_resident_addrs=simt
 sparse_copy=aiv_datacopypad
@@ -50,6 +52,20 @@ sparse_copy=aiv_datacopypad
 
 An explicit mode fails the install instead of silently omitting the operator
 library when Bisheng compilation fails.
+
+For A5 run-package installation, set the architecture explicitly even if the
+container provides `lspci`:
+
+```bash
+export SOC_VERSION=ascend950pr_957b
+export ASCEND_AIV_NPU_ARCH=dav-c310
+export ASCEND_SIMT_NPU_ARCH=dav-3510
+```
+
+Resolution order for the AIV architecture is `ASCEND_AIV_NPU_ARCH`, then
+`SOC_VERSION`, then PCI detection. Installation stops if none determines an
+architecture. The same AIV setting is used by `copy_extend` and every selected
+AIV operator translation unit.
 
 ## Tests
 
@@ -75,3 +91,9 @@ as one multi-descriptor batch, repeats it three times in both directions, and
 synchronizes before every comparison. Run it separately for `aiv_all`,
 `simt_lru`, and `simt_all`; success of AIV/DataCopyPad does not by itself prove
 SIMT scalar LD/ST access to registered Host DVA.
+
+The randomized SIMT/AIV semantic comparison covers unique Top-K values only.
+Repeated Top-K values currently differ: SIMT deduplicates them, while the
+original AIV miss collection may retain repeated positions. The SIMT address
+kernel is also a correctness-oriented implementation whose repeated prefix
+scans require separate performance measurement at larger request counts.

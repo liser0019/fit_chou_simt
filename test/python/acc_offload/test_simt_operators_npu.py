@@ -159,6 +159,90 @@ class TestA5SimtOperators(unittest.TestCase):
                     torch.npu.synchronize()
                     self.assertTrue(torch.equal(destination.cpu(), host))
 
+    def test_sparse_copy_registered_host_unaligned_addresses(self):
+        cases = [(1, 8), (1, 32), (3, 128)]
+        repeats = 3
+        guard_bytes = 5
+        hosts = [
+            offload.empty([offset + size + guard_bytes], dtype=torch.uint8).zero_()
+            for offset, size in cases
+        ]
+        host_device_addresses = [int(offload.get_device_address(host)) for host in hosts]
+        self.assertTrue(all(address != 0 for address in host_device_addresses))
+        lengths = self.npu_tensor([size for _, size in cases], torch.int32)
+        task_count = self.npu_tensor([len(cases)], torch.int32)
+
+        for repeat in range(repeats):
+            sources = [
+                (
+                    torch.arange(offset + size + guard_bytes, dtype=torch.int32,
+                                 device=self.device)
+                    + 29 * repeat
+                    + index
+                ).remainder(251).to(torch.uint8)
+                for index, (offset, size) in enumerate(cases)
+            ]
+            destinations = [torch.zeros_like(source) for source in sources]
+            for host in hosts:
+                host.zero_()
+
+            src_ptrs = self.npu_tensor(
+                [source.data_ptr() + offset for source, (offset, _) in zip(sources, cases)],
+                torch.int64,
+            )
+            dst_ptrs = self.npu_tensor(
+                [address + offset for address, (offset, _) in zip(host_device_addresses, cases)],
+                torch.int64,
+            )
+            self.assertEqual(
+                offload.sparse_copy(src_ptrs, dst_ptrs, lengths, task_count, self.device),
+                0,
+            )
+            torch.npu.synchronize()
+            for (offset, size), host, source in zip(cases, hosts, sources):
+                with self.subTest(direction="npu_to_host", repeat=repeat,
+                                  offset=offset, size=size):
+                    torch.npu.synchronize()
+                    expected = source.cpu()[offset:offset + size]
+                    self.assertTrue(torch.equal(host[offset:offset + size], expected))
+                    torch.npu.synchronize()
+                    self.assertTrue(torch.equal(host[:offset], torch.zeros_like(host[:offset])))
+                    torch.npu.synchronize()
+                    self.assertTrue(torch.equal(
+                        host[offset + size:], torch.zeros_like(host[offset + size:])
+                    ))
+
+            src_ptrs = self.npu_tensor(
+                [address + offset for address, (offset, _) in zip(host_device_addresses, cases)],
+                torch.int64,
+            )
+            dst_ptrs = self.npu_tensor(
+                [destination.data_ptr() + offset
+                 for destination, (offset, _) in zip(destinations, cases)],
+                torch.int64,
+            )
+            self.assertEqual(
+                offload.sparse_copy(src_ptrs, dst_ptrs, lengths, task_count, self.device),
+                0,
+            )
+            torch.npu.synchronize()
+            for (offset, size), destination, host in zip(cases, destinations, hosts):
+                with self.subTest(direction="host_to_npu", repeat=repeat,
+                                  offset=offset, size=size):
+                    torch.npu.synchronize()
+                    actual = destination.cpu()
+                    self.assertTrue(
+                        torch.equal(actual[offset:offset + size], host[offset:offset + size])
+                    )
+                    torch.npu.synchronize()
+                    self.assertTrue(
+                        torch.equal(actual[:offset], torch.zeros_like(actual[:offset]))
+                    )
+                    torch.npu.synchronize()
+                    self.assertTrue(torch.equal(
+                        actual[offset + size:], torch.zeros_like(actual[offset + size:])
+                    ))
+
 
 if __name__ == "__main__":
     unittest.main()

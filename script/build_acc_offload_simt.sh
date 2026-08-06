@@ -76,6 +76,8 @@ rm -f "${objects[@]}"
 
 {
     echo "mode=${selected_kernel_impl}"
+    echo "aiv_npu_arch=${aiv_npu_arch}"
+    echo "simt_npu_arch=${simt_npu_arch}"
     echo "lru_resident_compact=${implementations[1]}"
     echo "compute_lru_resident_addrs=${implementations[2]}"
     echo "sparse_copy=${implementations[0]}"

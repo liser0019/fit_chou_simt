@@ -227,12 +227,18 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
     assert "MF_ACC_OFFLOAD_KERNEL_IMPL" in install
     assert 'selected_kernel_impl="aiv_all"' in install
+    assert "ASCEND_AIV_NPU_ARCH" in install
+    assert "SOC_VERSION" in install
+    assert 'cce_param="--cce-aicore-arch=${aiv_npu_arch}"' in install
+    assert "Cannot determine AIV architecture" in install
     assert "acc_offload_kernel_impl.info" in install
     for mode in ("aiv_all", "simt_lru", "simt_all"):
         assert mode in install
     for implementation in ("aiv_datacopypad", "simt_ldst"):
         assert implementation in install
     for marker in (
+        'echo "aiv_npu_arch=${aiv_npu_arch}"',
+        'echo "simt_npu_arch=${simt_npu_arch}"',
         'echo "lru_resident_compact=${lru_compact_impl}"',
         'echo "compute_lru_resident_addrs=${resident_addrs_impl}"',
         'echo "sparse_copy=${sparse_copy_impl}"',
@@ -242,6 +248,19 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "--npu-arch=${simt_npu_arch}" in install
     assert 'sparse_copy_source="acc_offload_sparse_copy.cpp"' in install
     assert 'sparse_copy_source="acc_offload_sparse_copy_simt.cpp"' in install
+    for required_artifact in (
+        "libmf_hybm_accoffload.so",
+        "libmf_hybm_accoffload_kernel.so",
+        "acc_offload_kernel_impl.info",
+    ):
+        assert required_artifact in install
+
+    npu_test = (repo / "test/python/acc_offload/test_simt_operators_npu.py").read_text(
+        encoding="utf-8"
+    )
+    assert "test_sparse_copy_registered_host_unaligned_addresses" in npu_test
+    assert "cases = [(1, 8), (1, 32), (3, 128)]" in npu_test
+    assert "address + offset" in npu_test
 
     operators = repo / "src/acc_offload/csrc/operators"
     for name in ("acc_offload_lru_compact_simt.cpp", "acc_offload_lru_resident_addrs_simt.cpp",

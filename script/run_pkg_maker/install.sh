@@ -262,6 +262,11 @@ function check_path()
 }
 
 function get_ascend_version() {
+    if ! command -v lspci >/dev/null 2>&1; then
+        print "WARNING" "lspci not found; use ASCEND_AIV_NPU_ARCH or SOC_VERSION to select the AIV architecture."
+        return
+    fi
+
     cnt=$(lspci | grep Processing | grep Huawei | grep d802 -c)
     if [ "${cnt}" -gt 0 ]; then
         ascend_version="A2"
@@ -316,7 +321,7 @@ function install_wheel_package() {
 
 function try_install_extend()
 {
-    requested_kernel_impl=${MF_ACC_OFFLOAD_KERNEL_IMPL:-auto}
+    requested_kernel_impl=${MF_ACC_OFFLOAD_KERNEL_IMPL:-aiv_all}
     case "${requested_kernel_impl}" in
         auto)
             # Preserve the registered-host configuration that has already run
@@ -333,19 +338,41 @@ function try_install_extend()
     esac
     print "INFO" "selected accoffload kernel mode: ${selected_kernel_impl}"
 
+    # Resolve the AIV architecture independently from PCI visibility. Docker
+    # images frequently omit lspci even when the host device is Ascend 950.
+    aiv_npu_arch=${ASCEND_AIV_NPU_ARCH:-}
+    if [ -z "${aiv_npu_arch}" ]; then
+        case "${SOC_VERSION:-}" in
+            ascend950*|Ascend950*|ASCEND950*)
+                aiv_npu_arch="dav-c310"
+                ;;
+        esac
+    fi
+    if [ -z "${aiv_npu_arch}" ]; then
+        case "${ascend_version}" in
+            A5)
+                aiv_npu_arch="dav-c310"
+                ;;
+            A2|A3)
+                aiv_npu_arch="dav-c220"
+                ;;
+        esac
+    fi
+    if [ -z "${aiv_npu_arch}" ]; then
+        print "ERROR" "Cannot determine AIV architecture. Set ASCEND_AIV_NPU_ARCH (A5: dav-c310) or SOC_VERSION (A5: ascend950pr_957b)."
+        exit 1
+    fi
+    if [[ ! "${aiv_npu_arch}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        print "ERROR" "Invalid ASCEND_AIV_NPU_ARCH value: ${aiv_npu_arch}"
+        exit 1
+    fi
+    cce_param="--cce-aicore-arch=${aiv_npu_arch}"
+    print "INFO" "selected AIV architecture: ${aiv_npu_arch}"
+
     bisheng_path=$(which bisheng 2>/dev/null)
     if [ -z "${bisheng_path}" ]; then
-        if [ "${requested_kernel_impl}" != "auto" ]; then
-            print "ERROR" "bisheng Not Found; cannot build requested ${selected_kernel_impl} accoffload kernels."
-            exit 1
-        fi
-        print "WARNING" "bisheng Not Found, skip install extend lib."
-        return
-    fi
-
-    cce_param="--cce-aicore-arch=dav-c220"
-    if [ "${ascend_version}" == "A5" ]; then
-        cce_param="--cce-aicore-arch=dav-c310"
+        print "ERROR" "bisheng Not Found; cannot build requested ${selected_kernel_impl} accoffload kernels."
+        exit 1
     fi
 
     cd ${script_dir}/../copy_extend
@@ -360,8 +387,8 @@ function try_install_extend()
     fi
 
     if [ ! -d "${script_dir}/../accoffload_operators" ]; then
-        print "INFO" "accoffload_operators not found, skip install accoffload extend lib."
-        return
+        print "ERROR" "accoffload_operators not found; cannot install requested ${selected_kernel_impl} mode."
+        exit 1
     fi
 
     cd ${script_dir}/../accoffload_operators
@@ -397,6 +424,10 @@ function try_install_extend()
     esac
 
     simt_npu_arch=${ASCEND_SIMT_NPU_ARCH:-dav-3510}
+    if [[ ! "${simt_npu_arch}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        print "ERROR" "Invalid ASCEND_SIMT_NPU_ARCH value: ${simt_npu_arch}"
+        exit 1
+    fi
     simt_compile_params="--npu-arch=${simt_npu_arch} --enable-simt"
     kernel_sources="${sparse_copy_source} ${lru_compact_source} ${resident_addrs_source}"
     kernel_objects=""
@@ -438,9 +469,9 @@ function try_install_extend()
     torch_dir=$(${python_bin} -c "import torch; import os; print(os.path.dirname(torch.__file__))" 2>/dev/null)
     torch_npu_dir=$(${python_bin} -c "import torch_npu; import os; print(os.path.dirname(torch_npu.__file__))" 2>/dev/null)
     if [ -z "${torch_dir}" ] || [ -z "${torch_npu_dir}" ]; then
-        print "WARNING" "torch/torch_npu not found, skip accoffload extend lib."
+        print "ERROR" "torch/torch_npu not found; cannot build accoffload host launch library."
         rm -f libmf_hybm_accoffload_kernel.so
-        return
+        exit 1
     fi
     ascend_home=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
 
@@ -469,9 +500,9 @@ function try_install_extend()
         -isystem ${torch_npu_dir}/include/torch_npu/csrc/core/npu \
         acc_offload_operators_launch.cpp -o acc_offload_operators_launch.o
     if [ $? -ne 0 ]; then
-        print "WARNING" "g++ compile acc_offload_operators_launch.cpp failed, skip accoffload extend lib."
+        print "ERROR" "g++ compile acc_offload_operators_launch.cpp failed."
         rm -f libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o
-        return
+        exit 1
     fi
 
     g++ -shared -fPIC -o libmf_hybm_accoffload.so \
@@ -483,19 +514,51 @@ function try_install_extend()
         -Wl,-z,noexecstack -Wl,-z,relro -Wl,-z,now \
         -Wl,-rpath,\$ORIGIN -Wl,-rpath,${torch_dir}/lib -Wl,-rpath,${torch_npu_dir}/lib -Wl,-rpath,${ascend_home}/lib64
     if [ $? -ne 0 ]; then
-        print "WARNING" "link libmf_hybm_accoffload.so failed, skip accoffload extend lib."
+        print "ERROR" "link libmf_hybm_accoffload.so failed."
         rm -f libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o
-        return
+        exit 1
     fi
 
-    \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so ${install_dir}//${pkg_arch}-${os1}/lib64
-    impl_info=${install_dir}//${pkg_arch}-${os1}/lib64/acc_offload_kernel_impl.info
+    accoffload_lib_dir=${install_dir}/${pkg_arch}-${os1}/lib64
+    if ! \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+        "${accoffload_lib_dir}"; then
+        print "ERROR" "copy accoffload libraries into ${accoffload_lib_dir} failed."
+        rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+            acc_offload_operators_launch.o
+        exit 1
+    fi
+    impl_info=${accoffload_lib_dir}/acc_offload_kernel_impl.info
     {
         echo "mode=${selected_kernel_impl}"
+        echo "aiv_npu_arch=${aiv_npu_arch}"
+        echo "simt_npu_arch=${simt_npu_arch}"
         echo "lru_resident_compact=${lru_compact_impl}"
         echo "compute_lru_resident_addrs=${resident_addrs_impl}"
         echo "sparse_copy=${sparse_copy_impl}"
     } > "${impl_info}"
+    for installed_artifact in \
+        "${accoffload_lib_dir}/libmf_hybm_accoffload.so" \
+        "${accoffload_lib_dir}/libmf_hybm_accoffload_kernel.so" \
+        "${impl_info}"; do
+        if [ ! -s "${installed_artifact}" ]; then
+            print "ERROR" "required accoffload install artifact missing or empty: ${installed_artifact}"
+            rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+                acc_offload_operators_launch.o
+            exit 1
+        fi
+    done
+    for expected_manifest_line in \
+        "mode=${selected_kernel_impl}" \
+        "aiv_npu_arch=${aiv_npu_arch}" \
+        "simt_npu_arch=${simt_npu_arch}" \
+        "lru_resident_compact=${lru_compact_impl}" \
+        "compute_lru_resident_addrs=${resident_addrs_impl}" \
+        "sparse_copy=${sparse_copy_impl}"; do
+        if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
+            print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
+            exit 1
+        fi
+    done
     rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
         acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
         acc_offload_sparse_copy_simt.o acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o

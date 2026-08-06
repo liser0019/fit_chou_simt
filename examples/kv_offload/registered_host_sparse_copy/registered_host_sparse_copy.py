@@ -19,6 +19,7 @@ from memfabric_hybrid import offload
 
 ONE_GIB = 1 << 30
 COPY_SIZES = (1, 7, 8, 31, 32, 33, 128, 257, 1024)
+UNALIGNED_CASES = ((1, 8), (1, 32), (3, 128))
 REPEATS = 3
 
 
@@ -121,6 +122,83 @@ def main() -> None:
                     )
             print(
                 f"[PASS] registered Host DDR bidirectional batch repeat={repeat}",
+                flush=True,
+            )
+
+        guard_bytes = 5
+        unaligned_hosts = [
+            offload.empty([offset + size + guard_bytes], dtype=torch.uint8).zero_()
+            for offset, size in UNALIGNED_CASES
+        ]
+        unaligned_host_dvas = [
+            int(offload.get_device_address(host)) for host in unaligned_hosts
+        ]
+        for repeat in range(REPEATS):
+            sources = [
+                (
+                    torch.arange(offset + size + guard_bytes, dtype=torch.int32,
+                                 device=device)
+                    + repeat * 29
+                    + index
+                ).remainder_(251).to(torch.uint8)
+                for index, (offset, size) in enumerate(UNALIGNED_CASES)
+            ]
+            destinations = [torch.zeros_like(source) for source in sources]
+            for host in unaligned_hosts:
+                host.zero_()
+
+            _copy(
+                [source.data_ptr() + offset
+                 for source, (offset, _) in zip(sources, UNALIGNED_CASES)],
+                [address + offset
+                 for address, (offset, _) in zip(unaligned_host_dvas, UNALIGNED_CASES)],
+                [size for _, size in UNALIGNED_CASES],
+                device,
+            )
+            for (offset, size), host, source in zip(
+                    UNALIGNED_CASES, unaligned_hosts, sources):
+                torch.npu.synchronize()
+                if not torch.equal(
+                        host[offset:offset + size], source.cpu()[offset:offset + size]):
+                    raise AssertionError(
+                        "NPU to unaligned registered Host DDR failed: "
+                        f"repeat={repeat}, offset={offset}, size={size}"
+                    )
+                torch.npu.synchronize()
+                if not torch.equal(host[:offset], torch.zeros_like(host[:offset])):
+                    raise AssertionError("NPU to Host copy overwrote the prefix guard")
+                torch.npu.synchronize()
+                if not torch.equal(
+                        host[offset + size:], torch.zeros_like(host[offset + size:])):
+                    raise AssertionError("NPU to Host copy overwrote the suffix guard")
+
+            _copy(
+                [address + offset
+                 for address, (offset, _) in zip(unaligned_host_dvas, UNALIGNED_CASES)],
+                [destination.data_ptr() + offset
+                 for destination, (offset, _) in zip(destinations, UNALIGNED_CASES)],
+                [size for _, size in UNALIGNED_CASES],
+                device,
+            )
+            for (offset, size), destination, host in zip(
+                    UNALIGNED_CASES, destinations, unaligned_hosts):
+                torch.npu.synchronize()
+                if not torch.equal(
+                        destination.cpu()[offset:offset + size], host[offset:offset + size]):
+                    raise AssertionError(
+                        "unaligned registered Host DDR to NPU failed: "
+                        f"repeat={repeat}, offset={offset}, size={size}"
+                    )
+                torch.npu.synchronize()
+                actual = destination.cpu()
+                if not torch.equal(actual[:offset], torch.zeros_like(actual[:offset])):
+                    raise AssertionError("Host to NPU copy overwrote the prefix guard")
+                torch.npu.synchronize()
+                if not torch.equal(
+                        actual[offset + size:], torch.zeros_like(actual[offset + size:])):
+                    raise AssertionError("Host to NPU copy overwrote the suffix guard")
+            print(
+                f"[PASS] unaligned registered Host DDR batch repeat={repeat}",
                 flush=True,
             )
 
