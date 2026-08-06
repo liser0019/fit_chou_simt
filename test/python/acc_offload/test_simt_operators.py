@@ -226,6 +226,8 @@ def test_a5_build_selects_simt_sources_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
     assert 'if [ "${ascend_version}" == "A5" ]' in install
+    assert "MF_ACC_OFFLOAD_KERNEL_IMPL" in install
+    assert "acc_offload_kernel_impl.info" in install
     assert "--enable-simt" in install
     assert "--npu-arch=${simt_npu_arch}" in install
 

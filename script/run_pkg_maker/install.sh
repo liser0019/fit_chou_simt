@@ -316,8 +316,31 @@ function install_wheel_package() {
 
 function try_install_extend()
 {
+    requested_kernel_impl=${MF_ACC_OFFLOAD_KERNEL_IMPL:-auto}
+    case "${requested_kernel_impl}" in
+        auto)
+            if [ "${ascend_version}" == "A5" ]; then
+                selected_kernel_impl="simt"
+            else
+                selected_kernel_impl="aiv"
+            fi
+            ;;
+        aiv|simt)
+            selected_kernel_impl="${requested_kernel_impl}"
+            ;;
+        *)
+            print "ERROR" "MF_ACC_OFFLOAD_KERNEL_IMPL must be auto, aiv, or simt; got ${requested_kernel_impl}"
+            exit 1
+            ;;
+    esac
+    print "INFO" "selected accoffload kernel implementation: ${selected_kernel_impl}"
+
     bisheng_path=$(which bisheng 2>/dev/null)
     if [ -z "${bisheng_path}" ]; then
+        if [ "${selected_kernel_impl}" == "simt" ]; then
+            print "ERROR" "bisheng Not Found; cannot build requested SIMT accoffload kernels."
+            exit 1
+        fi
         print "WARNING" "bisheng Not Found, skip install extend lib."
         return
     fi
@@ -352,7 +375,7 @@ function try_install_extend()
     kernel_sources="acc_offload_sparse_copy.cpp acc_offload_lru_compact.cpp acc_offload_lru_resident_addrs.cpp"
     kernel_compile_params="${cce_param}"
     kernel_link_params=""
-    if [ "${ascend_version}" == "A5" ]; then
+    if [ "${selected_kernel_impl}" == "simt" ]; then
         kernel_sources="acc_offload_sparse_copy_simt.cpp acc_offload_lru_compact_simt.cpp acc_offload_lru_resident_addrs_simt.cpp"
         # Official CANN 9.x SIMT compilation uses dav-3510 for Ascend 950/Atlas
         # 350. Allow internal toolchains to override the architecture string.
@@ -387,8 +410,11 @@ function try_install_extend()
         rm -f ${kernel_objects}
     fi
     if [ ${kernel_build_failed} -ne 0 ]; then
-        print "WARNING" "bisheng compile accoffload kernel TUs failed."
+        print "ERROR" "bisheng compile ${selected_kernel_impl} accoffload kernel TUs failed."
         rm -f libmf_hybm_accoffload_kernel.so
+        if [ "${selected_kernel_impl}" == "simt" ]; then
+            exit 1
+        fi
         return
     fi
 
@@ -447,6 +473,8 @@ function try_install_extend()
     fi
 
     \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so ${install_dir}//${pkg_arch}-${os1}/lib64
+    echo "${selected_kernel_impl}" > \
+        ${install_dir}//${pkg_arch}-${os1}/lib64/acc_offload_kernel_impl.info
     rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
         acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
         acc_offload_sparse_copy_simt.o acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o

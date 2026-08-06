@@ -33,6 +33,10 @@ class TestA5SimtOperators(unittest.TestCase):
         config.device_id = 0
         config.reserve_size = 64 << 20
         config.alloc_size = 64 << 20
+        config.world_size = 1
+        config.rank_id = 0
+        config.scene = offload.Scene.LOCAL
+        config.register_host_memory = True
         if offload.initialize(config) != 0:
             raise RuntimeError("offload.initialize failed")
 
@@ -106,6 +110,38 @@ class TestA5SimtOperators(unittest.TestCase):
         torch.npu.synchronize()
         for source, destination in zip(sources, destinations):
             self.assertTrue(torch.equal(source.cpu(), destination.cpu()))
+
+    def test_sparse_copy_registered_host_round_trip(self):
+        byte_count = 257
+        host = offload.empty([byte_count], dtype=torch.uint8).zero_()
+        host_device_address = int(offload.get_device_address(host))
+        source = torch.arange(byte_count, dtype=torch.int32, device=self.device)
+        source = source.remainder(251).to(torch.uint8)
+        destination = torch.zeros_like(source)
+        lengths = self.npu_tensor([byte_count], torch.int32)
+        task_count = self.npu_tensor([1], torch.int32)
+
+        src_ptrs = self.npu_tensor([source.data_ptr()], torch.int64)
+        dst_ptrs = self.npu_tensor([host_device_address], torch.int64)
+        self.assertEqual(
+            offload.sparse_copy(
+                src_ptrs, dst_ptrs, lengths, task_count, self.device
+            ),
+            0,
+        )
+        torch.npu.synchronize()
+        self.assertTrue(torch.equal(host, source.cpu()))
+
+        src_ptrs = self.npu_tensor([host_device_address], torch.int64)
+        dst_ptrs = self.npu_tensor([destination.data_ptr()], torch.int64)
+        self.assertEqual(
+            offload.sparse_copy(
+                src_ptrs, dst_ptrs, lengths, task_count, self.device
+            ),
+            0,
+        )
+        torch.npu.synchronize()
+        self.assertTrue(torch.equal(destination.cpu(), host))
 
 
 if __name__ == "__main__":
