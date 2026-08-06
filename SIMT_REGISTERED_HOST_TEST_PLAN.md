@@ -10,6 +10,33 @@ This tree combines:
 The public operator ABI is unchanged. The paired vLLM-Ascend tree does not
 need another code change.
 
+## Confirmed A5 behavior
+
+Server testing established the following boundary:
+
+```text
+SIMT lru_resident_compact                         PASS
+SIMT compute_lru_resident_addrs                   PASS
+AIV/DataCopyPad SparseCopy <-> registered Host   PASS
+SIMT scalar LD/ST SparseCopy <-> registered Host FAIL (invalid GM access)
+```
+
+Consequently, `simt_lru` is the production experiment. `simt_all` remains
+available for NPU-to-NPU testing only and must not be used for registered-Host
+KV Offload. After any 507035/vector-core error, run the recovery check in a new
+process before continuing:
+
+```bash
+python3 - <<'PY'
+import torch
+import torch_npu
+x = torch.arange(8, dtype=torch.int32, device="npu:0")
+torch.npu.synchronize()
+print("result:", x.cpu().tolist())
+print("NPU_RECOVERY_CHECK=PASS")
+PY
+```
+
 ## Build once, install each operator combination separately
 
 ```bash
@@ -64,10 +91,41 @@ simt_npu_arch=dav-3510
 lru_resident_compact=simt
 compute_lru_resident_addrs=simt
 sparse_copy=simt_ldst
+kernel_library=libmf_hybm_accoffload_kernel.so
 ```
 
-The other expected SparseCopy entries are `aiv_datacopypad` for both
-`aiv_all` and `simt_lru`.
+For `simt_lru`, the output must include:
+
+```text
+mode=simt_lru
+aiv_npu_arch=dav-c310
+simt_npu_arch=dav-3510
+lru_resident_compact=simt
+compute_lru_resident_addrs=simt
+sparse_copy=aiv_datacopypad
+kernel_library_aiv=libmf_hybm_accoffload_kernel_aiv.so
+kernel_library_simt=libmf_hybm_accoffload_kernel_simt.so
+```
+
+Verify symbol ownership and Host-library dependencies:
+
+```bash
+LIB_DIR=/workspace/opt/memfabric-a5-simt-lru/memfabric_hybrid/latest/\
+x86_64-linux/lib64
+
+nm -D "${LIB_DIR}/libmf_hybm_accoffload_kernel_aiv.so" | \
+  grep OffloadOps
+nm -D "${LIB_DIR}/libmf_hybm_accoffload_kernel_simt.so" | \
+  grep OffloadOps
+readelf -d "${LIB_DIR}/libmf_hybm_accoffload.so" | \
+  grep -E 'NEEDED|RPATH|RUNPATH'
+ldd "${LIB_DIR}/libmf_hybm_accoffload.so" | \
+  grep libmf_hybm_accoffload_kernel
+```
+
+Expected ownership is SparseCopy only in the AIV library and Compact/Addrs
+only in the SIMT library. Both device libraries must appear as resolved Host
+library dependencies.
 
 ## Select exactly one installed mode per fresh shell
 
@@ -126,8 +184,8 @@ Use a new process/container after any 507035 or vector-core exception.
    python3 test/python/acc_offload/test_simt_operators.py
    ```
 
-2. In a fresh process for each installed mode, run NPU-only operator checks
-   plus the registered-Host copy matrix:
+2. In fresh `aiv_all` and `simt_lru` processes, run NPU operator checks plus
+   the registered-Host copy matrix:
 
    ```bash
    MF_RUN_A5_SIMT_TESTS=1 \
@@ -141,7 +199,11 @@ Use a new process/container after any 507035 or vector-core exception.
    `(offset, size)` pairs `(1, 8)`, `(1, 32)`, and `(3, 128)` in both
    directions.
 
-3. Dedicated registered Host D2H/H2D matrix:
+   Under `simt_all`, the same test file runs the two LRU tests and NPU-to-NPU
+   SparseCopy, but explicitly skips both registered-Host SparseCopy methods.
+
+3. Under `aiv_all` and then `simt_lru`, run the dedicated registered Host
+   D2H/H2D matrix:
 
    ```bash
    python3 \
@@ -151,7 +213,10 @@ Use a new process/container after any 507035 or vector-core exception.
 
    Required marker: `REGISTERED_HOST_SPARSE_COPY_PASS`.
 
-4. Standalone three-operator chain:
+   This script refuses to run when the installed manifest says `simt_all`.
+
+4. With the `simt_lru` environment still selected, run the standalone
+   three-operator chain:
 
    ```bash
    python3 \
@@ -161,7 +226,8 @@ Use a new process/container after any 507035 or vector-core exception.
 
    Required marker: `FULL_THREE_OPS_REGISTERED_PASS`.
 
-5. Start the already-integrated vLLM-Ascend with:
+5. Only after the `simt_lru` three-operator chain passes, start the
+   already-integrated vLLM-Ascend with:
 
    ```bash
    export VLLM_ASCEND_SPARSE_KV_LRU_BACKEND=npu
@@ -173,23 +239,22 @@ Keep TP=1 and `--enforce-eager` for the first comparison.
 Run the modes in this order, with a fresh EngineCore process after each mode:
 
 ```text
-aiv_all -> simt_lru -> simt_all registered-Host Copy
-        -> simt_all three-op chain -> simt_all vLLM
+aiv_all baseline
+  -> simt_lru compile/symbol/dependency checks
+  -> simt_lru registered-Host Copy
+  -> simt_lru three-op chain
+  -> simt_lru vLLM
 ```
 
 ## Interpretation
 
-- If NPU-to-NPU SIMT SparseCopy passes but registered-Host round trip fails,
-  the likely boundary is SIMT scalar LD/ST access to Host DVA, not Host
-  registration or the two LRU operators.
 - If registered-Host round trip passes but the standalone three-op test fails,
   investigate Compact/Addrs semantics and same-stream descriptor visibility.
 - If all minimal tests pass but vLLM fails, compare runtime descriptors and
   state lifetimes against the original AIV control.
-- `simt_lru` is also the first server-side mixed-link check: one `dav-c310`
-  AIV object and two `dav-3510 --enable-simt` objects are linked into one
-  kernel library. If only this mode fails to link, investigate Bisheng mixed
-  object support before changing either algorithm.
+- `simt_lru` no longer performs a mixed device link. Its AIV and SIMT objects
+  are linked into two independent device libraries, and only the Host library
+  depends on both.
 
 ## Known semantic and performance boundaries
 

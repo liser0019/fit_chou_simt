@@ -242,12 +242,21 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
         'echo "lru_resident_compact=${lru_compact_impl}"',
         'echo "compute_lru_resident_addrs=${resident_addrs_impl}"',
         'echo "sparse_copy=${sparse_copy_impl}"',
+        'echo "kernel_library_aiv=${aiv_kernel_library}"',
+        'echo "kernel_library_simt=${simt_kernel_library}"',
     ):
         assert marker in install
     assert "--enable-simt" in install
     assert "--npu-arch=${simt_npu_arch}" in install
     assert 'sparse_copy_source="acc_offload_sparse_copy.cpp"' in install
     assert 'sparse_copy_source="acc_offload_sparse_copy_simt.cpp"' in install
+    assert "build_acc_offload_device_library" in install
+    assert 'aiv_kernel_library="libmf_hybm_accoffload_kernel_aiv.so"' in install
+    assert 'simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"' in install
+    assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
+    assert "require_device_symbol" in install
+    assert "reject_device_symbol" in install
+    assert "readelf -d libmf_hybm_accoffload.so" in install
     for required_artifact in (
         "libmf_hybm_accoffload.so",
         "libmf_hybm_accoffload_kernel.so",
@@ -261,6 +270,8 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "test_sparse_copy_registered_host_unaligned_addresses" in npu_test
     assert "cases = [(1, 8), (1, 32), (3, 128)]" in npu_test
     assert "address + offset" in npu_test
+    assert 'if self.kernel_mode == "simt_all"' in npu_test
+    assert "SIMT scalar LD/ST to registered Host DVA is unsupported" in npu_test
 
     operators = repo / "src/acc_offload/csrc/operators"
     for name in ("acc_offload_lru_compact_simt.cpp", "acc_offload_lru_resident_addrs_simt.cpp",

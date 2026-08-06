@@ -16,6 +16,25 @@ import unittest
 
 RUN_A5_TESTS = os.getenv("MF_RUN_A5_SIMT_TESTS") == "1"
 
+
+def load_installed_kernel_manifest():
+    extend_lib_path = os.getenv("MEMFABRIC_HYBRID_EXTEND_LIB_PATH")
+    if not extend_lib_path:
+        raise RuntimeError(
+            "MEMFABRIC_HYBRID_EXTEND_LIB_PATH is unset; source the selected "
+            "MemFabric installation's set_env.sh before running NPU tests"
+        )
+    manifest_path = os.path.join(extend_lib_path, "acc_offload_kernel_impl.info")
+    values = {}
+    with open(manifest_path, encoding="utf-8") as manifest:
+        for line in manifest:
+            key, separator, value = line.strip().partition("=")
+            if separator:
+                values[key] = value
+    if values.get("mode") not in {"aiv_all", "simt_lru", "simt_all"}:
+        raise RuntimeError(f"invalid or missing kernel mode in {manifest_path}: {values}")
+    return manifest_path, values
+
 if RUN_A5_TESTS:
     import torch
     import torch_npu  # noqa: F401
@@ -27,6 +46,13 @@ if RUN_A5_TESTS:
 class TestA5SimtOperators(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.manifest_path, cls.kernel_manifest = load_installed_kernel_manifest()
+        cls.kernel_mode = cls.kernel_manifest["mode"]
+        print(
+            f"[KERNEL_IMPLEMENTATION] path={cls.manifest_path} "
+            f"values={cls.kernel_manifest}",
+            flush=True,
+        )
         torch.npu.set_device(0)
         cls.device = torch.device("npu:0")
         config = offload.OffloadConfig()
@@ -112,6 +138,11 @@ class TestA5SimtOperators(unittest.TestCase):
             self.assertTrue(torch.equal(source.cpu(), destination.cpu()))
 
     def test_sparse_copy_registered_host_bidirectional_matrix(self):
+        if self.kernel_mode == "simt_all":
+            self.skipTest(
+                "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
+                "validated A5/CANN environment; use simt_lru"
+            )
         sizes = [1, 7, 8, 31, 32, 33, 128, 257, 1024]
         repeats = 3
         hosts = [offload.empty([size], dtype=torch.uint8).zero_() for size in sizes]
@@ -160,6 +191,11 @@ class TestA5SimtOperators(unittest.TestCase):
                     self.assertTrue(torch.equal(destination.cpu(), host))
 
     def test_sparse_copy_registered_host_unaligned_addresses(self):
+        if self.kernel_mode == "simt_all":
+            self.skipTest(
+                "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
+                "validated A5/CANN environment; use simt_lru"
+            )
         cases = [(1, 8), (1, 32), (3, 128)]
         repeats = 3
         guard_bytes = 5

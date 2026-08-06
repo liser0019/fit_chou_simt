@@ -319,6 +319,68 @@ function install_wheel_package() {
     pip3 install "${wheel_package}" --force-reinstall
 }
 
+function build_acc_offload_device_library()
+{
+    local output_library=$1
+    local kernel_kind=$2
+    shift 2
+    local kernel_sources="$*"
+    local compile_params="${cce_param}"
+    local link_params=""
+    local kernel_objects=""
+    local kernel_source
+    local kernel_object
+
+    if [ "${kernel_kind}" == "simt" ]; then
+        compile_params="${simt_compile_params}"
+        link_params="${simt_compile_params}"
+    fi
+
+    rm -f "${output_library}"
+    for kernel_source in ${kernel_sources}; do
+        kernel_object="${output_library%.so}_${kernel_source%.cpp}.o"
+        print "INFO" "building ${kernel_source} for ${output_library} with ${compile_params}"
+        if ! bisheng -x asc "${kernel_source}" -fPIC -c -g -o "${kernel_object}" \
+            ${compile_params}; then
+            rm -f ${kernel_objects} "${kernel_object}" "${output_library}"
+            return 1
+        fi
+        kernel_objects="${kernel_objects} ${kernel_object}"
+    done
+
+    if ! bisheng -shared -fPIC -g -o "${output_library}" ${kernel_objects} \
+        ${link_params}; then
+        rm -f ${kernel_objects} "${output_library}"
+        return 1
+    fi
+    rm -f ${kernel_objects}
+    return 0
+}
+
+function require_device_symbol()
+{
+    local library=$1
+    local symbol=$2
+    local symbols
+    symbols=$(nm -D "${library}" 2>/dev/null) || return 1
+    case "${symbols}" in
+        *"${symbol}"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+function reject_device_symbol()
+{
+    local library=$1
+    local symbol=$2
+    local symbols
+    symbols=$(nm -D "${library}" 2>/dev/null) || return 1
+    case "${symbols}" in
+        *"${symbol}"*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 function try_install_extend()
 {
     requested_kernel_impl=${MF_ACC_OFFLOAD_KERNEL_IMPL:-aiv_all}
@@ -429,40 +491,72 @@ function try_install_extend()
         exit 1
     fi
     simt_compile_params="--npu-arch=${simt_npu_arch} --enable-simt"
-    kernel_sources="${sparse_copy_source} ${lru_compact_source} ${resident_addrs_source}"
-    kernel_objects=""
-    kernel_build_failed=0
-    has_simt_kernel=0
-    for kernel_source in ${kernel_sources}; do
-        kernel_object=${kernel_source%.cpp}.o
-        kernel_compile_params="${cce_param}"
-        case "${kernel_source}" in
-            *_simt.cpp)
-                kernel_compile_params="${simt_compile_params}"
-                has_simt_kernel=1
-                ;;
-        esac
-        print "INFO" "building ${kernel_source} with ${kernel_compile_params}"
-        bisheng -x asc "${kernel_source}" -fPIC -c -g -o "${kernel_object}" ${kernel_compile_params}
-        if [ $? -ne 0 ]; then
-            kernel_build_failed=1
-            break
-        fi
-        kernel_objects="${kernel_objects} ${kernel_object}"
-    done
-    if [ ${kernel_build_failed} -eq 0 ]; then
-        kernel_link_params=""
-        if [ ${has_simt_kernel} -eq 1 ]; then
-            kernel_link_params="${simt_compile_params}"
-        fi
-        bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so ${kernel_objects} \
-            ${kernel_link_params} || kernel_build_failed=1
-    fi
-    rm -f ${kernel_objects}
-    if [ ${kernel_build_failed} -ne 0 ]; then
-        print "ERROR" "bisheng compile/link ${selected_kernel_impl} accoffload kernel TUs failed."
-        rm -f libmf_hybm_accoffload_kernel.so
+    single_kernel_library="libmf_hybm_accoffload_kernel.so"
+    aiv_kernel_library="libmf_hybm_accoffload_kernel_aiv.so"
+    simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"
+    rm -f "${single_kernel_library}" "${aiv_kernel_library}" "${simt_kernel_library}"
+
+    case "${selected_kernel_impl}" in
+        aiv_all)
+            kernel_libraries="${single_kernel_library}"
+            host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel"
+            if ! build_acc_offload_device_library "${single_kernel_library}" aiv \
+                "${sparse_copy_source}" "${lru_compact_source}" "${resident_addrs_source}"; then
+                print "ERROR" "build aiv_all device kernel library failed."
+                exit 1
+            fi
+            ;;
+        simt_lru)
+            kernel_libraries="${aiv_kernel_library} ${simt_kernel_library}"
+            host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel_aiv -lmf_hybm_accoffload_kernel_simt"
+            if ! build_acc_offload_device_library "${aiv_kernel_library}" aiv \
+                "${sparse_copy_source}"; then
+                print "ERROR" "build simt_lru AIV SparseCopy device library failed."
+                exit 1
+            fi
+            if ! build_acc_offload_device_library "${simt_kernel_library}" simt \
+                "${lru_compact_source}" "${resident_addrs_source}"; then
+                print "ERROR" "build simt_lru SIMT LRU device library failed."
+                rm -f "${aiv_kernel_library}"
+                exit 1
+            fi
+            ;;
+        simt_all)
+            kernel_libraries="${single_kernel_library}"
+            host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel"
+            if ! build_acc_offload_device_library "${single_kernel_library}" simt \
+                "${sparse_copy_source}" "${lru_compact_source}" "${resident_addrs_source}"; then
+                print "ERROR" "build simt_all device kernel library failed."
+                exit 1
+            fi
+            ;;
+    esac
+
+    if ! command -v nm >/dev/null 2>&1; then
+        print "ERROR" "nm not found; cannot verify accoffload device symbols."
+        rm -f ${kernel_libraries}
         exit 1
+    fi
+    if [ "${selected_kernel_impl}" == "simt_lru" ]; then
+        if ! require_device_symbol "${aiv_kernel_library}" OffloadOpsSparseCopy ||
+            ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompact ||
+            ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
+            ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompact ||
+            ! require_device_symbol "${simt_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
+            ! reject_device_symbol "${simt_kernel_library}" OffloadOpsSparseCopy; then
+            print "ERROR" "simt_lru device symbols are not isolated in the expected libraries."
+            rm -f ${kernel_libraries}
+            exit 1
+        fi
+    else
+        for required_symbol in OffloadOpsSparseCopy OffloadOpsLruCompact \
+            OffloadOpsComputeLruResidentAddrs; do
+            if ! require_device_symbol "${single_kernel_library}" "${required_symbol}"; then
+                print "ERROR" "${single_kernel_library} is missing ${required_symbol}."
+                rm -f ${kernel_libraries}
+                exit 1
+            fi
+        done
     fi
 
     python_bin=python3
@@ -470,7 +564,7 @@ function try_install_extend()
     torch_npu_dir=$(${python_bin} -c "import torch_npu; import os; print(os.path.dirname(torch_npu.__file__))" 2>/dev/null)
     if [ -z "${torch_dir}" ] || [ -z "${torch_npu_dir}" ]; then
         print "ERROR" "torch/torch_npu not found; cannot build accoffload host launch library."
-        rm -f libmf_hybm_accoffload_kernel.so
+        rm -f ${kernel_libraries}
         exit 1
     fi
     ascend_home=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
@@ -501,13 +595,13 @@ function try_install_extend()
         acc_offload_operators_launch.cpp -o acc_offload_operators_launch.o
     if [ $? -ne 0 ]; then
         print "ERROR" "g++ compile acc_offload_operators_launch.cpp failed."
-        rm -f libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o
+        rm -f ${kernel_libraries} acc_offload_operators_launch.o
         exit 1
     fi
 
     g++ -shared -fPIC -o libmf_hybm_accoffload.so \
         acc_offload_operators_launch.o \
-        -L. -lmf_hybm_accoffload_kernel \
+        -Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed \
         -L${torch_dir}/lib -ltorch -lc10 -ltorch_python \
         -L${torch_npu_dir}/lib -ltorch_npu \
         -L${ascend_home}/lib64 -lopapi \
@@ -515,15 +609,47 @@ function try_install_extend()
         -Wl,-rpath,\$ORIGIN -Wl,-rpath,${torch_dir}/lib -Wl,-rpath,${torch_npu_dir}/lib -Wl,-rpath,${ascend_home}/lib64
     if [ $? -ne 0 ]; then
         print "ERROR" "link libmf_hybm_accoffload.so failed."
-        rm -f libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o
+        rm -f ${kernel_libraries} acc_offload_operators_launch.o
         exit 1
     fi
 
+    if ! command -v readelf >/dev/null 2>&1; then
+        print "ERROR" "readelf not found; cannot verify host library dependencies."
+        rm -f libmf_hybm_accoffload.so ${kernel_libraries} acc_offload_operators_launch.o
+        exit 1
+    fi
+    host_dynamic_section=$(readelf -d libmf_hybm_accoffload.so 2>/dev/null)
+    if [ $? -ne 0 ]; then
+        print "ERROR" "readelf failed for libmf_hybm_accoffload.so."
+        rm -f libmf_hybm_accoffload.so ${kernel_libraries} acc_offload_operators_launch.o
+        exit 1
+    fi
+    for kernel_library in ${kernel_libraries}; do
+        case "${host_dynamic_section}" in
+            *"${kernel_library}"*) ;;
+            *)
+                print "ERROR" "Host library is missing NEEDED dependency ${kernel_library}."
+                rm -f libmf_hybm_accoffload.so ${kernel_libraries} \
+                    acc_offload_operators_launch.o
+                exit 1
+                ;;
+        esac
+    done
+    case "${host_dynamic_section}" in
+        *"\$ORIGIN"*) ;;
+        *)
+            print "ERROR" "Host library has no \$ORIGIN runtime search path."
+            rm -f libmf_hybm_accoffload.so ${kernel_libraries} \
+                acc_offload_operators_launch.o
+            exit 1
+            ;;
+    esac
+
     accoffload_lib_dir=${install_dir}/${pkg_arch}-${os1}/lib64
-    if ! \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+    if ! \cp libmf_hybm_accoffload.so ${kernel_libraries} \
         "${accoffload_lib_dir}"; then
         print "ERROR" "copy accoffload libraries into ${accoffload_lib_dir} failed."
-        rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+        rm -f libmf_hybm_accoffload.so ${kernel_libraries} \
             acc_offload_operators_launch.o
         exit 1
     fi
@@ -535,14 +661,21 @@ function try_install_extend()
         echo "lru_resident_compact=${lru_compact_impl}"
         echo "compute_lru_resident_addrs=${resident_addrs_impl}"
         echo "sparse_copy=${sparse_copy_impl}"
+        if [ "${selected_kernel_impl}" == "simt_lru" ]; then
+            echo "kernel_library_aiv=${aiv_kernel_library}"
+            echo "kernel_library_simt=${simt_kernel_library}"
+        else
+            echo "kernel_library=${single_kernel_library}"
+        fi
     } > "${impl_info}"
-    for installed_artifact in \
-        "${accoffload_lib_dir}/libmf_hybm_accoffload.so" \
-        "${accoffload_lib_dir}/libmf_hybm_accoffload_kernel.so" \
-        "${impl_info}"; do
+    installed_artifacts="${accoffload_lib_dir}/libmf_hybm_accoffload.so ${impl_info}"
+    for kernel_library in ${kernel_libraries}; do
+        installed_artifacts="${installed_artifacts} ${accoffload_lib_dir}/${kernel_library}"
+    done
+    for installed_artifact in ${installed_artifacts}; do
         if [ ! -s "${installed_artifact}" ]; then
             print "ERROR" "required accoffload install artifact missing or empty: ${installed_artifact}"
-            rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so \
+            rm -f libmf_hybm_accoffload.so ${kernel_libraries} \
                 acc_offload_operators_launch.o
             exit 1
         fi
@@ -559,9 +692,20 @@ function try_install_extend()
             exit 1
         fi
     done
-    rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
-        acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
-        acc_offload_sparse_copy_simt.o acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o
+    if [ "${selected_kernel_impl}" == "simt_lru" ]; then
+        for expected_manifest_line in \
+            "kernel_library_aiv=${aiv_kernel_library}" \
+            "kernel_library_simt=${simt_kernel_library}"; do
+            if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
+                print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
+                exit 1
+            fi
+        done
+    elif ! grep -Fqx "kernel_library=${single_kernel_library}" "${impl_info}"; then
+        print "ERROR" "acc_offload_kernel_impl.info has no single-kernel library entry."
+        exit 1
+    fi
+    rm -f libmf_hybm_accoffload.so ${kernel_libraries} acc_offload_operators_launch.o
     print "INFO" "install accoffload extend lib success"
 }
 

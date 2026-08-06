@@ -48,7 +48,16 @@ simt_npu_arch=dav-3510
 lru_resident_compact=simt
 compute_lru_resident_addrs=simt
 sparse_copy=aiv_datacopypad
+kernel_library_aiv=libmf_hybm_accoffload_kernel_aiv.so
+kernel_library_simt=libmf_hybm_accoffload_kernel_simt.so
 ```
+
+`simt_lru` deliberately uses two device libraries. The AIV library contains
+only SparseCopy and is compiled for `dav-c310`; the SIMT library contains only
+Compact and Resident Addrs and is compiled for `dav-3510 --enable-simt`.
+The Host launch library retains both as `DT_NEEDED` dependencies with
+`--no-as-needed` and loads them from `$ORIGIN`. AIV and SIMT objects are never
+passed to the same device-library link operation.
 
 An explicit mode fails the install instead of silently omitting the operator
 library when Bisheng compilation fails.
@@ -86,11 +95,16 @@ The public C/Python ABI is unchanged. The SIMT LRU implementation reuses
 `token_mark_workspace` as per-thread compaction scratch. `token_pos_workspace`
 and `epochs` remain present for compatibility with existing callers.
 
-The device test submits the byte sizes `1, 7, 8, 31, 32, 33, 128, 257, 1024`
+For `aiv_all` and `simt_lru`, the device test submits the byte sizes
+`1, 7, 8, 31, 32, 33, 128, 257, 1024`
 as one multi-descriptor batch, repeats it three times in both directions, and
-synchronizes before every comparison. Run it separately for `aiv_all`,
-`simt_lru`, and `simt_all`; success of AIV/DataCopyPad does not by itself prove
-SIMT scalar LD/ST access to registered Host DVA.
+synchronizes before every comparison.
+
+True A5/CANN testing established that the two SIMT LRU operators run, but the
+colleague-provided SIMT SparseCopy raises an invalid GM/cross-device access
+when scalar LD/ST targets registered Host DVA. Therefore `simt_all` is retained
+only for NPU-to-NPU experiments. Its registered-Host tests are skipped before
+kernel launch; registered-Host KV Offload must use `aiv_all` or `simt_lru`.
 
 The randomized SIMT/AIV semantic comparison covers unique Top-K values only.
 Repeated Top-K values currently differ: SIMT deduplicates them, while the

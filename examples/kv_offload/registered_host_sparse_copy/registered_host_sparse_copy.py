@@ -10,6 +10,7 @@ current device process; stop and restart the container before another test.
 """
 
 import argparse
+import os
 
 import torch
 import torch_npu
@@ -21,6 +22,33 @@ ONE_GIB = 1 << 30
 COPY_SIZES = (1, 7, 8, 31, 32, 33, 128, 257, 1024)
 UNALIGNED_CASES = ((1, 8), (1, 32), (3, 128))
 REPEATS = 3
+
+
+def _load_kernel_mode() -> str:
+    extend_lib_path = os.environ.get("MEMFABRIC_HYBRID_EXTEND_LIB_PATH")
+    if not extend_lib_path:
+        raise RuntimeError(
+            "MEMFABRIC_HYBRID_EXTEND_LIB_PATH is unset; source set_env.sh for "
+            "the selected installation"
+        )
+    manifest_path = os.path.join(extend_lib_path, "acc_offload_kernel_impl.info")
+    with open(manifest_path, encoding="utf-8") as manifest:
+        values = dict(
+            line.strip().split("=", 1)
+            for line in manifest
+            if "=" in line
+        )
+    mode = values.get("mode", "")
+    print(f"[KERNEL_IMPLEMENTATION] path={manifest_path} values={values}", flush=True)
+    if mode == "simt_all":
+        raise RuntimeError(
+            "simt_all registered Host DVA copy is disabled: SIMT scalar LD/ST "
+            "triggered an invalid GM access on the validated A5/CANN server; "
+            "install and source simt_lru instead"
+        )
+    if mode not in {"aiv_all", "simt_lru"}:
+        raise RuntimeError(f"unsupported or missing installed kernel mode: {mode!r}")
+    return mode
 
 
 def _copy(
@@ -51,6 +79,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", type=int, default=0)
     args = parser.parse_args()
+
+    _load_kernel_mode()
 
     torch.npu.set_device(args.device)
     mf.set_log_level(3)

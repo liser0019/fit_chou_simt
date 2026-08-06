@@ -21,27 +21,12 @@ mkdir -p "${output_dir}"
 
 case "${selected_kernel_impl}" in
     aiv_all)
-        sources=(
-            "acc_offload_sparse_copy.cpp"
-            "acc_offload_lru_compact.cpp"
-            "acc_offload_lru_resident_addrs.cpp"
-        )
         implementations=("aiv_datacopypad" "aiv" "aiv")
         ;;
     simt_lru)
-        sources=(
-            "acc_offload_sparse_copy.cpp"
-            "acc_offload_lru_compact_simt.cpp"
-            "acc_offload_lru_resident_addrs_simt.cpp"
-        )
         implementations=("aiv_datacopypad" "simt" "simt")
         ;;
     simt_all)
-        sources=(
-            "acc_offload_sparse_copy_simt.cpp"
-            "acc_offload_lru_compact_simt.cpp"
-            "acc_offload_lru_resident_addrs_simt.cpp"
-        )
         implementations=("simt_ldst" "simt" "simt")
         ;;
     *)
@@ -50,29 +35,66 @@ case "${selected_kernel_impl}" in
         ;;
 esac
 
-objects=()
-has_simt=0
-for source in "${sources[@]}"; do
-    object="${output_dir}/${source%.cpp}.o"
-    if [[ "${source}" == *_simt.cpp ]]; then
+build_device_library() {
+    local output_library=$1
+    local kernel_kind=$2
+    shift 2
+    local sources=("$@")
+    local flags=()
+    local link_flags=()
+    local objects=()
+    local source
+    local object
+
+    if [[ "${kernel_kind}" == "simt" ]]; then
         flags=(--npu-arch="${simt_npu_arch}" --enable-simt)
-        has_simt=1
+        link_flags=("${flags[@]}")
     else
         flags=(--cce-aicore-arch="${aiv_npu_arch}")
     fi
-    echo "Building ${source} (${flags[*]})"
-    bisheng -x asc "${operator_dir}/${source}" -fPIC -c -O2 \
-        "${flags[@]}" -o "${object}"
-    objects+=("${object}")
-done
 
-link_flags=()
-if [[ ${has_simt} -eq 1 ]]; then
-    link_flags=(--npu-arch="${simt_npu_arch}" --enable-simt)
-fi
-bisheng -shared -fPIC -O2 "${objects[@]}" "${link_flags[@]}" \
-    -o "${output_dir}/libmf_hybm_accoffload_kernel.so"
-rm -f "${objects[@]}"
+    for source in "${sources[@]}"; do
+        object="${output_dir}/${output_library%.so}_${source%.cpp}.o"
+        echo "Building ${source} -> ${output_library} (${flags[*]})"
+        bisheng -x asc "${operator_dir}/${source}" -fPIC -c -O2 \
+            "${flags[@]}" -o "${object}"
+        objects+=("${object}")
+    done
+    bisheng -shared -fPIC -O2 "${objects[@]}" "${link_flags[@]}" \
+        -o "${output_dir}/${output_library}"
+    rm -f "${objects[@]}"
+}
+
+single_kernel_library="libmf_hybm_accoffload_kernel.so"
+aiv_kernel_library="libmf_hybm_accoffload_kernel_aiv.so"
+simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"
+rm -f "${output_dir}/${single_kernel_library}" \
+    "${output_dir}/${aiv_kernel_library}" "${output_dir}/${simt_kernel_library}"
+
+case "${selected_kernel_impl}" in
+    aiv_all)
+        kernel_libraries=("${single_kernel_library}")
+        build_device_library "${single_kernel_library}" aiv \
+            acc_offload_sparse_copy.cpp \
+            acc_offload_lru_compact.cpp \
+            acc_offload_lru_resident_addrs.cpp
+        ;;
+    simt_lru)
+        kernel_libraries=("${aiv_kernel_library}" "${simt_kernel_library}")
+        build_device_library "${aiv_kernel_library}" aiv \
+            acc_offload_sparse_copy.cpp
+        build_device_library "${simt_kernel_library}" simt \
+            acc_offload_lru_compact_simt.cpp \
+            acc_offload_lru_resident_addrs_simt.cpp
+        ;;
+    simt_all)
+        kernel_libraries=("${single_kernel_library}")
+        build_device_library "${single_kernel_library}" simt \
+            acc_offload_sparse_copy_simt.cpp \
+            acc_offload_lru_compact_simt.cpp \
+            acc_offload_lru_resident_addrs_simt.cpp
+        ;;
+esac
 
 {
     echo "mode=${selected_kernel_impl}"
@@ -81,12 +103,32 @@ rm -f "${objects[@]}"
     echo "lru_resident_compact=${implementations[1]}"
     echo "compute_lru_resident_addrs=${implementations[2]}"
     echo "sparse_copy=${implementations[0]}"
+    if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
+        echo "kernel_library_aiv=${aiv_kernel_library}"
+        echo "kernel_library_simt=${simt_kernel_library}"
+    else
+        echo "kernel_library=${single_kernel_library}"
+    fi
 } > "${output_dir}/acc_offload_kernel_impl.info"
 
-if command -v nm >/dev/null 2>&1; then
-    exported_symbols=$(nm -D "${output_dir}/libmf_hybm_accoffload_kernel.so")
-    for symbol in OffloadOpsSparseCopy OffloadOpsLruCompact OffloadOpsComputeLruResidentAddrs; do
-        if ! grep -q "${symbol}" <<<"${exported_symbols}"; then
+if ! command -v nm >/dev/null 2>&1; then
+    echo "ERROR: nm not found; cannot verify device symbols." >&2
+    exit 1
+fi
+if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
+    aiv_symbols=$(nm -D "${output_dir}/${aiv_kernel_library}")
+    simt_symbols=$(nm -D "${output_dir}/${simt_kernel_library}")
+    [[ "${aiv_symbols}" == *OffloadOpsSparseCopy* ]]
+    [[ "${aiv_symbols}" != *OffloadOpsLruCompact* ]]
+    [[ "${aiv_symbols}" != *OffloadOpsComputeLruResidentAddrs* ]]
+    [[ "${simt_symbols}" == *OffloadOpsLruCompact* ]]
+    [[ "${simt_symbols}" == *OffloadOpsComputeLruResidentAddrs* ]]
+    [[ "${simt_symbols}" != *OffloadOpsSparseCopy* ]]
+else
+    exported_symbols=$(nm -D "${output_dir}/${single_kernel_library}")
+    for symbol in OffloadOpsSparseCopy OffloadOpsLruCompact \
+        OffloadOpsComputeLruResidentAddrs; do
+        if [[ "${exported_symbols}" != *"${symbol}"* ]]; then
             echo "ERROR: missing exported symbol ${symbol}" >&2
             exit 1
         fi
