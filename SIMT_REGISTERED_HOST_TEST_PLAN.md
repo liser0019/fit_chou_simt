@@ -88,7 +88,8 @@ For `simt_all`, the output must be:
 mode=simt_all
 aiv_npu_arch=dav-c310
 simt_npu_arch=dav-3510
-lru_resident_compact=simt
+lru_resident_compact=simt_phased_linear
+lru_resident_compact_legacy=simt_thread_per_row
 compute_lru_resident_addrs=simt
 sparse_copy=simt_ldst
 kernel_library=libmf_hybm_accoffload_kernel.so
@@ -100,7 +101,8 @@ For `simt_lru`, the output must include:
 mode=simt_lru
 aiv_npu_arch=dav-c310
 simt_npu_arch=dav-3510
-lru_resident_compact=simt
+lru_resident_compact=simt_phased_linear
+lru_resident_compact_legacy=simt_thread_per_row
 compute_lru_resident_addrs=simt
 sparse_copy=aiv_datacopypad
 kernel_library_aiv=libmf_hybm_accoffload_kernel_aiv.so
@@ -202,6 +204,19 @@ Use a new process/container after any 507035 or vector-core exception.
    Under `simt_all`, the same test file runs the two LRU tests and NPU-to-NPU
    SparseCopy, but explicitly skips both registered-Host SparseCopy methods.
 
+   The `simt_lru` run now includes the exact production shape
+   `num_reqs=1, topk=2048, capacity=4096, max_token=4096`.  It verifies the
+   first all-miss round and the following all-hit round after synchronizing the
+   NPU stream.  After the normal run passes, enable the 100-repeat gate:
+
+   ```bash
+   MF_RUN_A5_SIMT_TESTS=1 MF_RUN_A5_SIMT_STRESS=1 \
+   python3 test/python/acc_offload/test_simt_operators_npu.py \
+     TestA5SimtOperators.test_lru_compact_production_shape -v
+   ```
+
+   Required marker: `PRODUCTION_SIMT_LRU_PASS ... repeats=100`.
+
 3. Under `aiv_all` and then `simt_lru`, run the dedicated registered Host
    D2H/H2D matrix:
 
@@ -215,7 +230,8 @@ Use a new process/container after any 507035 or vector-core exception.
 
    This script refuses to run when the installed manifest says `simt_all`.
 
-4. With the `simt_lru` environment still selected, run the standalone
+4. Only after the production-shape Compact test and its 100-repeat gate pass,
+   run the standalone
    three-operator chain:
 
    ```bash
@@ -258,12 +274,18 @@ aiv_all baseline
 
 ## Known semantic and performance boundaries
 
-- The randomized SIMT/AIV LRU equivalence test covers unique Top-K values.
-  The current SIMT model deduplicates repeated Top-K tokens and propagates the
-  first assigned slot; the original AIV miss loop may emit one miss per
-  repeated position. Full integration currently assumes upstream Top-K values
-  are unique. Validate that invariant before treating duplicate inputs as
-  equivalent.
+- The optimized Compact deliberately follows the CPU/AIV compatibility
+  behavior for duplicate Top-K values: the first occurrence owns a resident
+  hit, while later unresolved occurrences can be independent misses.  The
+  offline model compares the phased algorithm against that oracle in 10,000
+  randomized cases, and the NPU suite contains a direct duplicate case.
+- The old colleague implementation is still exported as
+  `OffloadOpsLruCompactLegacy` for rollback/A-B, but the default
+  `OffloadOpsLruCompact` selects the phased linear path for production shapes.
+- The phased implementation uses separate same-stream kernel launches as
+  synchronization boundaries. Bisheng compilation and exact A5 cross-kernel
+  DCache visibility remain server gates; a local workstation result is not a
+  substitute.
 - The SIMT resident-address implementation repeatedly scans request prefixes.
   It is a correctness prototype and may approach `O(num_reqs^2 * topk)` work.
   Record Compact and Addrs latency separately after correctness is established;

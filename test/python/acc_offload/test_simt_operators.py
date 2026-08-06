@@ -9,7 +9,7 @@ import random
 
 
 def lru_compact(topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru_slots, max_token):
-    """Reference for one request row of acc_offload_lru_compact_simt.cpp."""
+    """Compatibility oracle shared by the CPU and AIV implementations."""
     capacity = len(slot_to_token)
     if last_req_id != req_id:
         slot_to_token[:] = [-1] * capacity
@@ -21,57 +21,119 @@ def lru_compact(topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru
         if 0 <= token < max_token and token >= stable_prefix_len:
             slot_to_token[slot] = -1
 
-    current_slots = [-1] * len(topk)
+    # The production CPU/AIV path records the first Top-K position.  If a
+    # corrupted resident state contains duplicate tokens, old LRU order makes
+    # the last matching slot win at that first position.
+    token_positions = {}
     for pos, token in enumerate(topk):
-        if not 0 <= token < max_token:
-            continue
-        for slot in lru_slots:
-            if 0 <= slot < capacity and slot_to_token[slot] == token:
-                current_slots[pos] = slot
-                break
+        if 0 <= token < max_token and token not in token_positions:
+            token_positions[token] = pos
 
-    unique_misses = []
-    miss_positions = []
-    for pos, token in enumerate(topk):
-        if 0 <= token < max_token and current_slots[pos] < 0 and token not in unique_misses:
-            unique_misses.append(token)
-            miss_positions.append(pos)
+    current_slots = [-1] * len(topk)
+    hit_slots = []
+    evictable_slots = []
+    for slot in lru_slots:
+        if not 0 <= slot < capacity:
+            continue
+        token = slot_to_token[slot]
+        if token in token_positions:
+            current_slots[token_positions[token]] = slot
+            hit_slots.append(slot)
+        else:
+            evictable_slots.append(slot)
+
+    misses = [
+        (token, pos)
+        for pos, token in enumerate(topk)
+        if 0 <= token < max_token and current_slots[pos] < 0
+    ]
 
     miss_tokens = []
     miss_slots = []
-    for token, pos in zip(unique_misses, miss_positions):
-        chosen = next((slot for slot in lru_slots if slot not in current_slots), None)
-        if chosen is None:
-            break
+    for token, pos in misses[:len(evictable_slots)]:
+        chosen = evictable_slots[len(miss_slots)]
         slot_to_token[chosen] = token
         current_slots[pos] = chosen
         miss_tokens.append(token)
         miss_slots.append(chosen)
-
-    for pos, token in enumerate(topk):
-        if current_slots[pos] < 0:
-            for prior in range(pos):
-                if topk[prior] == token and current_slots[prior] >= 0:
-                    current_slots[pos] = current_slots[prior]
-                    break
-
-    assigned = set(miss_slots)
-    used = set(current_slots)
-
-    def category(slot):
-        if slot in assigned:
-            return 1
-        if slot in used:
-            return 2
-        return 0
-
-    lru_slots.sort(key=category)
+    lru_slots[:] = evictable_slots[len(miss_slots):] + miss_slots + hit_slots
     return {
         "last_req_id": last_req_id,
         "current_slots": current_slots,
         "miss_count": len(miss_tokens),
         "miss_tokens": miss_tokens,
         "miss_slots": miss_slots,
+        "slot_to_token": slot_to_token,
+        "lru_slots": lru_slots,
+    }
+
+
+def phased_lru_compact_model(
+    topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru_slots, max_token
+):
+    """CPU model of the production phased SIMT plan/assign/rebuild flow."""
+    capacity = len(slot_to_token)
+    if last_req_id != req_id:
+        slot_to_token[:] = [-1] * capacity
+        lru_slots[:] = list(range(capacity))
+        last_req_id = req_id
+
+    stable_prefix_len = min(max(stable_prefix_len, 0), max_token)
+    current_slots = [-1] * len(topk)
+    miss_tokens = [-1] * len(topk)
+    miss_slots = [-1] * len(topk)
+    for slot, token in enumerate(slot_to_token):
+        if 0 <= token < max_token and token >= stable_prefix_len:
+            slot_to_token[slot] = -1
+
+    token_position = {}
+    for pos, token in enumerate(topk):
+        if 0 <= token < max_token and token not in token_position:
+            token_position[token] = pos
+
+    encoded_lru = []
+    for slot in lru_slots:
+        if not 0 <= slot < capacity:
+            encoded_lru.append(-1)
+            continue
+        token = slot_to_token[slot]
+        if token in token_position:
+            current_slots[token_position[token]] = slot
+            encoded_lru.append(-slot - 2)
+        else:
+            encoded_lru.append(slot)
+
+    evictable = []
+    hits = []
+    for encoded in encoded_lru:
+        if encoded <= -2:
+            hits.append(-encoded - 2)
+        elif encoded >= 0:
+            evictable.append(encoded)
+
+    miss_positions = []
+    local_miss_count = 0
+    for pos, token in enumerate(topk):
+        if 0 <= token < max_token and current_slots[pos] < 0:
+            miss_tokens[local_miss_count] = token
+            miss_positions.append(pos)
+            local_miss_count += 1
+
+    assign_count = min(local_miss_count, len(evictable))
+    for miss_idx in range(assign_count):
+        slot = evictable[miss_idx]
+        token = miss_tokens[miss_idx]
+        pos = miss_positions[miss_idx]
+        slot_to_token[slot] = token
+        current_slots[pos] = slot
+        miss_slots[miss_idx] = slot
+    lru_slots[:] = evictable[assign_count:] + miss_slots[:assign_count] + hits
+    return {
+        "last_req_id": last_req_id,
+        "current_slots": current_slots,
+        "miss_count": assign_count,
+        "miss_tokens": miss_tokens[:assign_count],
+        "miss_slots": miss_slots[:assign_count],
         "slot_to_token": slot_to_token,
         "lru_slots": lru_slots,
     }
@@ -157,9 +219,9 @@ def test_lru_reset_stable_prefix_and_duplicate_topk():
         slot_to_token=[1, 4], lru_slots=[0, 1], max_token=32,
     )
     assert reset["last_req_id"] == 20
-    assert reset["miss_count"] == 1
-    assert reset["current_slots"] == [0, 0]
-    assert reset["slot_to_token"] == [4, -1]
+    assert reset["miss_count"] == 2
+    assert reset["current_slots"] == [0, 1]
+    assert reset["slot_to_token"] == [4, 4]
 
     invalidated = lru_compact(
         topk=[3, 8], req_id=20, last_req_id=20, stable_prefix_len=8,
@@ -195,6 +257,39 @@ def test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk():
         assert actual["lru_slots"] == expected[4]
 
 
+def test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates():
+    rng = random.Random(20260806)
+    for _ in range(10_000):
+        capacity, max_token = 8, 32
+        resident = [rng.randrange(-1, max_token) for _ in range(capacity)]
+        lru = list(range(capacity))
+        rng.shuffle(lru)
+        topk = [rng.randrange(-1, max_token + 1) for _ in range(6)]
+        req_id = rng.randrange(4)
+        last_req_id = rng.randrange(4)
+        stable_prefix = rng.randrange(-2, max_token + 3)
+
+        expected = lru_compact(
+            topk,
+            req_id,
+            last_req_id,
+            stable_prefix,
+            resident.copy(),
+            lru.copy(),
+            max_token,
+        )
+        actual = phased_lru_compact_model(
+            topk,
+            req_id,
+            last_req_id,
+            stable_prefix,
+            resident.copy(),
+            lru.copy(),
+            max_token,
+        )
+        assert actual == expected
+
+
 def test_address_generation_is_packed_and_filters_invalid_descriptors():
     src, dst, sizes, count = compute_addrs(
         miss_count=[2, 2], miss_tokens=[[5, -1], [3, 20]], miss_slots=[[2, 0], [1, 3]],
@@ -222,6 +317,65 @@ def test_sparse_copy_handles_odd_task_count_and_unaligned_ranges():
     assert memory == expected
 
 
+def test_production_shape_oracle_is_linear_and_deterministic():
+    topk = list(range(2048))
+    capacity = max_token = 4096
+    expected_lru = list(range(2048, capacity)) + list(range(2048))
+
+    baseline = None
+    for _ in range(100):
+        result = lru_compact(
+            topk=topk,
+            req_id=7,
+            last_req_id=-1,
+            stable_prefix_len=max_token,
+            slot_to_token=[-1] * capacity,
+            lru_slots=list(range(capacity)),
+            max_token=max_token,
+        )
+        snapshot = (
+            tuple(result["current_slots"]),
+            result["miss_count"],
+            tuple(result["miss_tokens"]),
+            tuple(result["miss_slots"]),
+            tuple(result["slot_to_token"]),
+            tuple(result["lru_slots"]),
+        )
+        if baseline is None:
+            baseline = snapshot
+        assert snapshot == baseline
+
+    assert baseline[0] == tuple(topk)
+    assert baseline[1] == 2048
+    assert baseline[2] == tuple(topk)
+    assert baseline[3] == tuple(topk)
+    assert baseline[4] == tuple(topk + [-1] * 2048)
+    assert baseline[5] == tuple(expected_lru)
+
+
+def test_production_simt_source_contract():
+    repo = Path(__file__).resolve().parents[3]
+    source = (repo / "src/acc_offload/csrc/operators/acc_offload_lru_compact_simt.cpp").read_text(
+        encoding="utf-8"
+    )
+    production = source.split("// Legacy colleague implementation", maxsplit=1)[0]
+    for symbol in (
+        "OffloadLruCompactResetPhasedSimtOps",
+        "OffloadLruCompactPreparePhasedSimtOps",
+        "OffloadLruCompactSimtOps",
+        "OffloadLruCompactAssignPhasedSimtOps",
+        "OffloadLruCompactRebuildPhasedSimtOps",
+    ):
+        assert symbol in production
+    assert "OffloadLruCompactLegacySimtOps" in source
+    assert "OffloadOpsLruCompactLegacy" in source
+    assert "topk <= max_token - 2" in source
+    assert "LRU_COMPACT_MAX_THREADS_PER_BLOCK" in source
+    assert "for (int64_t prior" not in production
+    assert "for (int64_t pos = 0; pos < topk; ++pos)" in production
+    assert "for (int64_t order = 0; order < capacity; ++order)" in production
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -236,12 +390,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
         assert mode in install
     for implementation in ("aiv_datacopypad", "simt_ldst"):
         assert implementation in install
+    assert 'lru_compact_impl="simt_phased_linear"' in install
     for marker in (
         'echo "aiv_npu_arch=${aiv_npu_arch}"',
         'echo "simt_npu_arch=${simt_npu_arch}"',
         'echo "lru_resident_compact=${lru_compact_impl}"',
         'echo "compute_lru_resident_addrs=${resident_addrs_impl}"',
         'echo "sparse_copy=${sparse_copy_impl}"',
+        'echo "lru_resident_compact_legacy=simt_thread_per_row"',
         'echo "kernel_library_aiv=${aiv_kernel_library}"',
         'echo "kernel_library_simt=${simt_kernel_library}"',
     ):
@@ -288,6 +444,9 @@ if __name__ == "__main__":
     test_lru_hit_miss_and_recency_update()
     test_lru_reset_stable_prefix_and_duplicate_topk()
     test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
+    test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
     test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
+    test_production_shape_oracle_is_linear_and_deterministic()
+    test_production_simt_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

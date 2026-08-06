@@ -456,8 +456,8 @@ function try_install_extend()
     cd ${script_dir}/../accoffload_operators
 
     # Select each operator independently.  In particular, simt_lru preserves
-    # the proven AIV/DataCopyPad SparseCopy while using the colleague-provided
-    # SIMT LRU and address kernels.  No implementation source is rewritten.
+    # the proven AIV/DataCopyPad SparseCopy while using the production-scale
+    # phased SIMT Compact and the SIMT address kernel.
     case "${selected_kernel_impl}" in
         aiv_all)
             sparse_copy_source="acc_offload_sparse_copy.cpp"
@@ -472,7 +472,7 @@ function try_install_extend()
             lru_compact_source="acc_offload_lru_compact_simt.cpp"
             resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
             sparse_copy_impl="aiv_datacopypad"
-            lru_compact_impl="simt"
+            lru_compact_impl="simt_phased_linear"
             resident_addrs_impl="simt"
             ;;
         simt_all)
@@ -480,7 +480,7 @@ function try_install_extend()
             lru_compact_source="acc_offload_lru_compact_simt.cpp"
             resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
             sparse_copy_impl="simt_ldst"
-            lru_compact_impl="simt"
+            lru_compact_impl="simt_phased_linear"
             resident_addrs_impl="simt"
             ;;
     esac
@@ -557,6 +557,17 @@ function try_install_extend()
                 exit 1
             fi
         done
+    fi
+    if [ "${selected_kernel_impl}" != "aiv_all" ]; then
+        legacy_library="${single_kernel_library}"
+        if [ "${selected_kernel_impl}" == "simt_lru" ]; then
+            legacy_library="${simt_kernel_library}"
+        fi
+        if ! require_device_symbol "${legacy_library}" OffloadOpsLruCompactLegacy; then
+            print "ERROR" "${legacy_library} is missing OffloadOpsLruCompactLegacy."
+            rm -f ${kernel_libraries}
+            exit 1
+        fi
     fi
 
     python_bin=python3
@@ -661,6 +672,9 @@ function try_install_extend()
         echo "lru_resident_compact=${lru_compact_impl}"
         echo "compute_lru_resident_addrs=${resident_addrs_impl}"
         echo "sparse_copy=${sparse_copy_impl}"
+        if [ "${selected_kernel_impl}" != "aiv_all" ]; then
+            echo "lru_resident_compact_legacy=simt_thread_per_row"
+        fi
         if [ "${selected_kernel_impl}" == "simt_lru" ]; then
             echo "kernel_library_aiv=${aiv_kernel_library}"
             echo "kernel_library_simt=${simt_kernel_library}"
@@ -692,6 +706,11 @@ function try_install_extend()
             exit 1
         fi
     done
+    if [ "${selected_kernel_impl}" != "aiv_all" ] &&
+        ! grep -Fqx "lru_resident_compact_legacy=simt_thread_per_row" "${impl_info}"; then
+        print "ERROR" "acc_offload_kernel_impl.info has no legacy SIMT Compact entry."
+        exit 1
+    fi
     if [ "${selected_kernel_impl}" == "simt_lru" ]; then
         for expected_manifest_line in \
             "kernel_library_aiv=${aiv_kernel_library}" \
