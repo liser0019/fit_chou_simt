@@ -222,14 +222,26 @@ def test_sparse_copy_handles_odd_task_count_and_unaligned_ranges():
     assert memory == expected
 
 
-def test_a5_build_selects_simt_sources_and_launch_shape():
+def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
-    assert 'if [ "${ascend_version}" == "A5" ]' in install
     assert "MF_ACC_OFFLOAD_KERNEL_IMPL" in install
+    assert 'selected_kernel_impl="aiv_all"' in install
     assert "acc_offload_kernel_impl.info" in install
+    for mode in ("aiv_all", "simt_lru", "simt_all"):
+        assert mode in install
+    for implementation in ("aiv_datacopypad", "simt_ldst"):
+        assert implementation in install
+    for marker in (
+        'echo "lru_resident_compact=${lru_compact_impl}"',
+        'echo "compute_lru_resident_addrs=${resident_addrs_impl}"',
+        'echo "sparse_copy=${sparse_copy_impl}"',
+    ):
+        assert marker in install
     assert "--enable-simt" in install
     assert "--npu-arch=${simt_npu_arch}" in install
+    assert 'sparse_copy_source="acc_offload_sparse_copy.cpp"' in install
+    assert 'sparse_copy_source="acc_offload_sparse_copy_simt.cpp"' in install
 
     operators = repo / "src/acc_offload/csrc/operators"
     for name in ("acc_offload_lru_compact_simt.cpp", "acc_offload_lru_resident_addrs_simt.cpp",
@@ -248,4 +260,4 @@ if __name__ == "__main__":
     test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
     test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
-    test_a5_build_selects_simt_sources_and_launch_shape()
+    test_a5_build_selects_per_operator_modes_and_launch_shape()

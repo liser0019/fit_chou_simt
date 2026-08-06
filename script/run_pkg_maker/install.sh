@@ -319,26 +319,24 @@ function try_install_extend()
     requested_kernel_impl=${MF_ACC_OFFLOAD_KERNEL_IMPL:-auto}
     case "${requested_kernel_impl}" in
         auto)
-            if [ "${ascend_version}" == "A5" ]; then
-                selected_kernel_impl="simt"
-            else
-                selected_kernel_impl="aiv"
-            fi
+            # Preserve the registered-host configuration that has already run
+            # successfully. Experimental SIMT modes require an explicit opt-in.
+            selected_kernel_impl="aiv_all"
             ;;
-        aiv|simt)
+        aiv_all|simt_lru|simt_all)
             selected_kernel_impl="${requested_kernel_impl}"
             ;;
         *)
-            print "ERROR" "MF_ACC_OFFLOAD_KERNEL_IMPL must be auto, aiv, or simt; got ${requested_kernel_impl}"
+            print "ERROR" "MF_ACC_OFFLOAD_KERNEL_IMPL must be auto, aiv_all, simt_lru, or simt_all; got ${requested_kernel_impl}"
             exit 1
             ;;
     esac
-    print "INFO" "selected accoffload kernel implementation: ${selected_kernel_impl}"
+    print "INFO" "selected accoffload kernel mode: ${selected_kernel_impl}"
 
     bisheng_path=$(which bisheng 2>/dev/null)
     if [ -z "${bisheng_path}" ]; then
-        if [ "${selected_kernel_impl}" == "simt" ]; then
-            print "ERROR" "bisheng Not Found; cannot build requested SIMT accoffload kernels."
+        if [ "${requested_kernel_impl}" != "auto" ]; then
+            print "ERROR" "bisheng Not Found; cannot build requested ${selected_kernel_impl} accoffload kernels."
             exit 1
         fi
         print "WARNING" "bisheng Not Found, skip install extend lib."
@@ -368,54 +366,72 @@ function try_install_extend()
 
     cd ${script_dir}/../accoffload_operators
 
-    # A5 provides native SIMT execution for irregular GM access. Keep the
-    # original AIV kernels as the A2/A3 compatibility path. The public symbols
-    # are identical, so the torch_npu adapter does not need an architecture
-    # specific build.
-    kernel_sources="acc_offload_sparse_copy.cpp acc_offload_lru_compact.cpp acc_offload_lru_resident_addrs.cpp"
-    kernel_compile_params="${cce_param}"
-    kernel_link_params=""
-    if [ "${selected_kernel_impl}" == "simt" ]; then
-        kernel_sources="acc_offload_sparse_copy_simt.cpp acc_offload_lru_compact_simt.cpp acc_offload_lru_resident_addrs_simt.cpp"
-        # Official CANN 9.x SIMT compilation uses dav-3510 for Ascend 950/Atlas
-        # 350. Allow internal toolchains to override the architecture string.
-        simt_npu_arch=${ASCEND_SIMT_NPU_ARCH:-dav-3510}
-        kernel_compile_params="--npu-arch=${simt_npu_arch} --enable-simt"
-        kernel_link_params="${kernel_compile_params}"
-        print "INFO" "building A5 SIMT accoffload kernels for ${simt_npu_arch}"
-    fi
+    # Select each operator independently.  In particular, simt_lru preserves
+    # the proven AIV/DataCopyPad SparseCopy while using the colleague-provided
+    # SIMT LRU and address kernels.  No implementation source is rewritten.
+    case "${selected_kernel_impl}" in
+        aiv_all)
+            sparse_copy_source="acc_offload_sparse_copy.cpp"
+            lru_compact_source="acc_offload_lru_compact.cpp"
+            resident_addrs_source="acc_offload_lru_resident_addrs.cpp"
+            sparse_copy_impl="aiv_datacopypad"
+            lru_compact_impl="aiv"
+            resident_addrs_impl="aiv"
+            ;;
+        simt_lru)
+            sparse_copy_source="acc_offload_sparse_copy.cpp"
+            lru_compact_source="acc_offload_lru_compact_simt.cpp"
+            resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
+            sparse_copy_impl="aiv_datacopypad"
+            lru_compact_impl="simt"
+            resident_addrs_impl="simt"
+            ;;
+        simt_all)
+            sparse_copy_source="acc_offload_sparse_copy_simt.cpp"
+            lru_compact_source="acc_offload_lru_compact_simt.cpp"
+            resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
+            sparse_copy_impl="simt_ldst"
+            lru_compact_impl="simt"
+            resident_addrs_impl="simt"
+            ;;
+    esac
 
-    # Compile all operator TUs into one kernel shared library. If bisheng cannot
-    # link multiple TUs in one step, fall back to per-TU objects then link.
+    simt_npu_arch=${ASCEND_SIMT_NPU_ARCH:-dav-3510}
+    simt_compile_params="--npu-arch=${simt_npu_arch} --enable-simt"
+    kernel_sources="${sparse_copy_source} ${lru_compact_source} ${resident_addrs_source}"
+    kernel_objects=""
     kernel_build_failed=0
-    bisheng -x asc ${kernel_sources} -fPIC -shared -g \
-        -o libmf_hybm_accoffload_kernel.so ${kernel_compile_params} || kernel_build_failed=1
-    if [ ${kernel_build_failed} -ne 0 ]; then
-        print "INFO" "bisheng multi-TU compile failed, trying per-TU objects + link."
-        kernel_objects=""
-        kernel_build_failed=0
-        for kernel_source in ${kernel_sources}; do
-            kernel_object=${kernel_source%.cpp}.o
-            bisheng -x asc ${kernel_source} -fPIC -c -g -o ${kernel_object} ${kernel_compile_params}
-            if [ $? -ne 0 ]; then
-                kernel_build_failed=1
-                break
-            fi
-            kernel_objects="${kernel_objects} ${kernel_object}"
-        done
-        if [ ${kernel_build_failed} -eq 0 ]; then
-            bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so ${kernel_objects} \
-                ${kernel_link_params} || kernel_build_failed=1
+    has_simt_kernel=0
+    for kernel_source in ${kernel_sources}; do
+        kernel_object=${kernel_source%.cpp}.o
+        kernel_compile_params="${cce_param}"
+        case "${kernel_source}" in
+            *_simt.cpp)
+                kernel_compile_params="${simt_compile_params}"
+                has_simt_kernel=1
+                ;;
+        esac
+        print "INFO" "building ${kernel_source} with ${kernel_compile_params}"
+        bisheng -x asc "${kernel_source}" -fPIC -c -g -o "${kernel_object}" ${kernel_compile_params}
+        if [ $? -ne 0 ]; then
+            kernel_build_failed=1
+            break
         fi
-        rm -f ${kernel_objects}
+        kernel_objects="${kernel_objects} ${kernel_object}"
+    done
+    if [ ${kernel_build_failed} -eq 0 ]; then
+        kernel_link_params=""
+        if [ ${has_simt_kernel} -eq 1 ]; then
+            kernel_link_params="${simt_compile_params}"
+        fi
+        bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so ${kernel_objects} \
+            ${kernel_link_params} || kernel_build_failed=1
     fi
+    rm -f ${kernel_objects}
     if [ ${kernel_build_failed} -ne 0 ]; then
-        print "ERROR" "bisheng compile ${selected_kernel_impl} accoffload kernel TUs failed."
+        print "ERROR" "bisheng compile/link ${selected_kernel_impl} accoffload kernel TUs failed."
         rm -f libmf_hybm_accoffload_kernel.so
-        if [ "${selected_kernel_impl}" == "simt" ]; then
-            exit 1
-        fi
-        return
+        exit 1
     fi
 
     python_bin=python3
@@ -473,8 +489,13 @@ function try_install_extend()
     fi
 
     \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so ${install_dir}//${pkg_arch}-${os1}/lib64
-    echo "${selected_kernel_impl}" > \
-        ${install_dir}//${pkg_arch}-${os1}/lib64/acc_offload_kernel_impl.info
+    impl_info=${install_dir}//${pkg_arch}-${os1}/lib64/acc_offload_kernel_impl.info
+    {
+        echo "mode=${selected_kernel_impl}"
+        echo "lru_resident_compact=${lru_compact_impl}"
+        echo "compute_lru_resident_addrs=${resident_addrs_impl}"
+        echo "sparse_copy=${sparse_copy_impl}"
+    } > "${impl_info}"
     rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
         acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
         acc_offload_sparse_copy_simt.o acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o

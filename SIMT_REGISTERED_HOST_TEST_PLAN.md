@@ -4,12 +4,13 @@ This tree combines:
 
 - the A5 registered-Host framework proven with the original AIV operators;
 - SIMT operator commit `194fbf5f`;
-- an install-time `aiv`/`simt` selector and registered-Host SIMT copy test.
+- an install-time three-mode, per-operator selector;
+- a registered-Host bidirectional SparseCopy size/multi-descriptor/repeat test.
 
 The public operator ABI is unchanged. The paired vLLM-Ascend tree does not
 need another code change.
 
-## Build and install SIMT explicitly
+## Build once, install each operator combination separately
 
 ```bash
 cd memfabric-full-npu-simt-v1
@@ -20,22 +21,42 @@ bash script/build_and_pack_run.sh \
   --xpu_type NPU \
   --build_test OFF
 
-export MF_ACC_OFFLOAD_KERNEL_IMPL=simt
+export MF_ACC_OFFLOAD_KERNEL_IMPL=simt_all
 # Use this only if the server's Bisheng requires a different A5 alias:
 # export ASCEND_SIMT_NPU_ARCH=dav-c310
 
 bash "$(find output -maxdepth 1 -name 'memfabric_hybrid-*.run' -print -quit)" \
-  --install-path=/workspace/opt/memfabric-a5-simt-v1
+  --install-path=/workspace/opt/memfabric-a5-simt-all
 ```
 
-Verify the install did not silently select AIV:
+Repeat installation with distinct paths for the two controls:
 
 ```bash
-cat /workspace/opt/memfabric-a5-simt-v1/memfabric_hybrid/latest/\
+export MF_ACC_OFFLOAD_KERNEL_IMPL=simt_lru
+bash memfabric_hybrid-*.run --install-path=/workspace/opt/memfabric-a5-simt-lru
+
+export MF_ACC_OFFLOAD_KERNEL_IMPL=aiv_all
+bash memfabric_hybrid-*.run --install-path=/workspace/opt/memfabric-a5-aiv-all
+```
+
+Verify each install's actual per-operator implementation:
+
+```bash
+cat /workspace/opt/memfabric-a5-simt-all/memfabric_hybrid/latest/\
 x86_64-linux/lib64/acc_offload_kernel_impl.info
 ```
 
-The output must be exactly `simt`.
+For `simt_all`, the output must be:
+
+```text
+mode=simt_all
+lru_resident_compact=simt
+compute_lru_resident_addrs=simt
+sparse_copy=simt_ldst
+```
+
+The other expected SparseCopy entries are `aiv_datacopypad` for both
+`aiv_all` and `simt_lru`.
 
 ## Test order
 
@@ -47,14 +68,20 @@ Use a new process/container after any 507035 or vector-core exception.
    python3 test/python/acc_offload/test_simt_operators.py
    ```
 
-2. NPU-only operator checks plus registered-Host SIMT copy round trip:
+2. In a fresh process for each installed mode, run NPU-only operator checks
+   plus the registered-Host copy matrix:
 
    ```bash
    MF_RUN_A5_SIMT_TESTS=1 \
    python3 test/python/acc_offload/test_simt_operators_npu.py -v
    ```
 
-3. Dedicated registered Host D2H/H2D round trip:
+   This covers 1, 7, 8, 31, 32, 33, 128, 257 and 1024 bytes in one
+   multi-descriptor submission, both directions, for three repeats. It obtains
+   every Host DVA with `offload.get_device_address()` and synchronizes before
+   each comparison.
+
+3. Dedicated registered Host D2H/H2D matrix:
 
    ```bash
    python3 \
@@ -98,7 +125,7 @@ Keep TP=1 and `--enforce-eager` for the first comparison.
 Reinstall with:
 
 ```bash
-export MF_ACC_OFFLOAD_KERNEL_IMPL=aiv
+export MF_ACC_OFFLOAD_KERNEL_IMPL=aiv_all
 bash memfabric_hybrid-*.run --install-path=/workspace/opt/memfabric-a5-aiv-control
 ```
 

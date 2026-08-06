@@ -111,37 +111,53 @@ class TestA5SimtOperators(unittest.TestCase):
         for source, destination in zip(sources, destinations):
             self.assertTrue(torch.equal(source.cpu(), destination.cpu()))
 
-    def test_sparse_copy_registered_host_round_trip(self):
-        byte_count = 257
-        host = offload.empty([byte_count], dtype=torch.uint8).zero_()
-        host_device_address = int(offload.get_device_address(host))
-        source = torch.arange(byte_count, dtype=torch.int32, device=self.device)
-        source = source.remainder(251).to(torch.uint8)
-        destination = torch.zeros_like(source)
-        lengths = self.npu_tensor([byte_count], torch.int32)
-        task_count = self.npu_tensor([1], torch.int32)
+    def test_sparse_copy_registered_host_bidirectional_matrix(self):
+        sizes = [1, 7, 8, 31, 32, 33, 128, 257, 1024]
+        repeats = 3
+        hosts = [offload.empty([size], dtype=torch.uint8).zero_() for size in sizes]
+        host_device_addresses = [int(offload.get_device_address(host)) for host in hosts]
+        self.assertTrue(all(address != 0 for address in host_device_addresses))
 
-        src_ptrs = self.npu_tensor([source.data_ptr()], torch.int64)
-        dst_ptrs = self.npu_tensor([host_device_address], torch.int64)
-        self.assertEqual(
-            offload.sparse_copy(
-                src_ptrs, dst_ptrs, lengths, task_count, self.device
-            ),
-            0,
-        )
-        torch.npu.synchronize()
-        self.assertTrue(torch.equal(host, source.cpu()))
+        lengths = self.npu_tensor(sizes, torch.int32)
+        task_count = self.npu_tensor([len(sizes)], torch.int32)
+        for repeat in range(repeats):
+            sources = [
+                (torch.arange(size, dtype=torch.int32, device=self.device) + 17 * repeat + index)
+                .remainder(251)
+                .to(torch.uint8)
+                for index, size in enumerate(sizes)
+            ]
+            destinations = [torch.zeros_like(source) for source in sources]
+            for host in hosts:
+                host.zero_()
 
-        src_ptrs = self.npu_tensor([host_device_address], torch.int64)
-        dst_ptrs = self.npu_tensor([destination.data_ptr()], torch.int64)
-        self.assertEqual(
-            offload.sparse_copy(
-                src_ptrs, dst_ptrs, lengths, task_count, self.device
-            ),
-            0,
-        )
-        torch.npu.synchronize()
-        self.assertTrue(torch.equal(destination.cpu(), host))
+            # One SparseCopy submission covers every requested byte boundary.
+            # synchronize() is deliberately before any CPU-side verification.
+            src_ptrs = self.npu_tensor([source.data_ptr() for source in sources], torch.int64)
+            dst_ptrs = self.npu_tensor(host_device_addresses, torch.int64)
+            self.assertEqual(
+                offload.sparse_copy(src_ptrs, dst_ptrs, lengths, task_count, self.device),
+                0,
+            )
+            torch.npu.synchronize()
+            for size, host, source in zip(sizes, hosts, sources):
+                with self.subTest(direction="npu_to_host", repeat=repeat, size=size):
+                    torch.npu.synchronize()
+                    self.assertTrue(torch.equal(host, source.cpu()))
+
+            src_ptrs = self.npu_tensor(host_device_addresses, torch.int64)
+            dst_ptrs = self.npu_tensor(
+                [destination.data_ptr() for destination in destinations], torch.int64
+            )
+            self.assertEqual(
+                offload.sparse_copy(src_ptrs, dst_ptrs, lengths, task_count, self.device),
+                0,
+            )
+            torch.npu.synchronize()
+            for size, destination, host in zip(sizes, destinations, hosts):
+                with self.subTest(direction="host_to_npu", repeat=repeat, size=size):
+                    torch.npu.synchronize()
+                    self.assertTrue(torch.equal(destination.cpu(), host))
 
 
 if __name__ == "__main__":

@@ -18,23 +18,26 @@ from memfabric_hybrid import offload
 
 
 ONE_GIB = 1 << 30
-COPY_BYTES = 4096
+COPY_SIZES = (1, 7, 8, 31, 32, 33, 128, 257, 1024)
+REPEATS = 3
 
 
 def _copy(
-    source: int,
-    destination: int,
-    length: int,
+    sources: list[int],
+    destinations: list[int],
+    copy_lengths: list[int],
     device: torch.device,
 ) -> None:
-    sources = torch.tensor([source], dtype=torch.int64, device=device)
-    destinations = torch.tensor([destination], dtype=torch.int64, device=device)
-    lengths = torch.tensor([length], dtype=torch.int32, device=device)
-    count = torch.tensor([1], dtype=torch.int32, device=device)
+    if not (len(sources) == len(destinations) == len(copy_lengths)):
+        raise ValueError("SparseCopy descriptor arrays must have equal lengths")
+    source_tensor = torch.tensor(sources, dtype=torch.int64, device=device)
+    destination_tensor = torch.tensor(destinations, dtype=torch.int64, device=device)
+    length_tensor = torch.tensor(copy_lengths, dtype=torch.int32, device=device)
+    count = torch.tensor([len(copy_lengths)], dtype=torch.int32, device=device)
     result = offload.sparse_copy(
-        sources,
-        destinations,
-        lengths,
+        source_tensor,
+        destination_tensor,
+        length_tensor,
         count,
         device,
     )
@@ -62,32 +65,65 @@ def main() -> None:
         raise RuntimeError("offload.initialize failed")
 
     try:
-        host = offload.empty([COPY_BYTES], dtype=torch.uint8).zero_()
-        host_device_address = int(offload.get_device_address(host))
+        hosts = [
+            offload.empty([copy_size], dtype=torch.uint8).zero_()
+            for copy_size in COPY_SIZES
+        ]
+        host_device_addresses = [
+            int(offload.get_device_address(host)) for host in hosts
+        ]
+        if any(address == 0 for address in host_device_addresses):
+            raise RuntimeError("offload.get_device_address returned a null Host DVA")
         device = torch.device("npu", args.device)
-        source = (
-            torch.arange(COPY_BYTES, dtype=torch.int32, device=device)
-            .remainder_(251)
-            .to(torch.uint8)
-        )
-        destination = torch.zeros(COPY_BYTES, dtype=torch.uint8, device=device)
+        for host, host_device_address in zip(hosts, host_device_addresses):
+            print(
+                "[REGISTERED_HOST] "
+                f"cpu=0x{host.data_ptr():x} device=0x{host_device_address:x} "
+                f"size={host.numel()} device_id={args.device}",
+                flush=True,
+            )
 
-        print(
-            "[REGISTERED_HOST] "
-            f"cpu=0x{host.data_ptr():x} device=0x{host_device_address:x} "
-            f"size={host.numel()} device_id={args.device}",
-            flush=True,
-        )
+        for repeat in range(REPEATS):
+            sources = [
+                (torch.arange(size, dtype=torch.int32, device=device) + repeat * 17 + index)
+                .remainder_(251)
+                .to(torch.uint8)
+                for index, size in enumerate(COPY_SIZES)
+            ]
+            destinations = [torch.zeros_like(source) for source in sources]
+            for host in hosts:
+                host.zero_()
 
-        _copy(source.data_ptr(), host_device_address, COPY_BYTES, device)
-        if not torch.equal(host, source.cpu()):
-            raise AssertionError("NPU to registered Host DDR comparison failed")
-        print("[PASS] NPU -> registered Host DDR", flush=True)
+            _copy(
+                [source.data_ptr() for source in sources],
+                host_device_addresses,
+                list(COPY_SIZES),
+                device,
+            )
+            for size, host, source in zip(COPY_SIZES, hosts, sources):
+                torch.npu.synchronize()
+                if not torch.equal(host, source.cpu()):
+                    raise AssertionError(
+                        f"NPU to registered Host DDR failed: repeat={repeat}, size={size}"
+                    )
 
-        _copy(host_device_address, destination.data_ptr(), COPY_BYTES, device)
-        if not torch.equal(destination.cpu(), host):
-            raise AssertionError("registered Host DDR to NPU comparison failed")
-        print("[PASS] registered Host DDR -> NPU", flush=True)
+            _copy(
+                host_device_addresses,
+                [destination.data_ptr() for destination in destinations],
+                list(COPY_SIZES),
+                device,
+            )
+            for size, destination, host in zip(COPY_SIZES, destinations, hosts):
+                torch.npu.synchronize()
+                if not torch.equal(destination.cpu(), host):
+                    raise AssertionError(
+                        f"registered Host DDR to NPU failed: repeat={repeat}, size={size}"
+                    )
+            print(
+                f"[PASS] registered Host DDR bidirectional batch repeat={repeat}",
+                flush=True,
+            )
+
         print("REGISTERED_HOST_SPARSE_COPY_PASS", flush=True)
     finally:
         offload.uninitialize()
