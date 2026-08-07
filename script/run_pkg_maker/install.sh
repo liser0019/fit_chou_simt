@@ -357,28 +357,25 @@ function build_acc_offload_device_library()
     return 0
 }
 
-function require_device_symbol()
+function has_exact_device_symbol()
 {
     local library=$1
     local symbol=$2
-    local symbols
-    symbols=$(nm -D "${library}" 2>/dev/null) || return 1
-    case "${symbols}" in
-        *"${symbol}"*) return 0 ;;
-        *) return 1 ;;
-    esac
+    nm -D --defined-only "${library}" 2>/dev/null |
+        awk -v expected="${symbol}" '
+            NF > 0 && $NF == expected { found = 1 }
+            END { exit(found ? 0 : 1) }
+        '
+}
+
+function require_device_symbol()
+{
+    has_exact_device_symbol "$1" "$2"
 }
 
 function reject_device_symbol()
 {
-    local library=$1
-    local symbol=$2
-    local symbols
-    symbols=$(nm -D "${library}" 2>/dev/null) || return 1
-    case "${symbols}" in
-        *"${symbol}"*) return 1 ;;
-        *) return 0 ;;
-    esac
+    ! has_exact_device_symbol "$1" "$2"
 }
 
 function try_install_extend()

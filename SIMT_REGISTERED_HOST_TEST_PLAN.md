@@ -205,9 +205,11 @@ Use a new process/container after any 507035 or vector-core exception.
    SparseCopy, but explicitly skips both registered-Host SparseCopy methods.
 
    The `simt_lru` run now includes the exact production shape
-   `num_reqs=1, topk=2048, capacity=4096, max_token=4096`.  It verifies the
-   first all-miss round and the following all-hit round after synchronizing the
-   NPU stream.  After the normal run passes, enable the 100-repeat gate:
+   `num_reqs=1, topk=2048, capacity=4096, max_token=4096`.  One test verifies
+   an all-miss to all-hit state transition and checks every external output.
+   The determinism test creates fresh inputs, outputs, and workspaces for each
+   invocation, synchronizes, and compares all seven external state tensors.
+   After the normal run passes, enable its 100-independent-run gate:
 
    ```bash
    MF_RUN_A5_SIMT_TESTS=1 MF_RUN_A5_SIMT_STRESS=1 \
@@ -215,7 +217,8 @@ Use a new process/container after any 507035 or vector-core exception.
      TestA5SimtOperators.test_lru_compact_production_shape -v
    ```
 
-   Required marker: `PRODUCTION_SIMT_LRU_PASS ... repeats=100`.
+   Required marker:
+   `PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS ... repeats=100`.
 
 3. Under `aiv_all` and then `simt_lru`, run the dedicated registered Host
    D2H/H2D matrix:
@@ -282,6 +285,8 @@ aiv_all baseline
 - The old colleague implementation is still exported as
   `OffloadOpsLruCompactLegacy` for rollback/A-B, but the default
   `OffloadOpsLruCompact` selects the phased linear path for production shapes.
+  Any unsupported shape that selects the legacy algorithm writes an explicit
+  `[SIMT_LRU_FALLBACK]` diagnostic with all dispatch dimensions to stderr.
 - The phased implementation uses separate same-stream kernel launches as
   synchronization boundaries. Bisheng compilation and exact A5 cross-kernel
   DCache visibility remain server gates; a local workstation result is not a

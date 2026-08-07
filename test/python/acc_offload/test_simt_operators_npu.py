@@ -74,6 +74,75 @@ class TestA5SimtOperators(unittest.TestCase):
     def npu_tensor(self, data, dtype):
         return torch.tensor(data, dtype=dtype, device=self.device)
 
+    def new_production_lru_state(self):
+        """Create a completely independent production-shape input state."""
+        num_reqs, topk, capacity, max_token = 1, 2048, 4096, 4096
+        return {
+            "num_reqs": num_reqs,
+            "topk": topk,
+            "capacity": capacity,
+            "max_token": max_token,
+            "req_ids": self.npu_tensor([20260806], torch.int64),
+            "last_req_ids": self.npu_tensor([-1], torch.int64),
+            "topk_indices": torch.arange(topk, dtype=torch.int32).view(1, -1).to(self.device),
+            "stable_prefix": self.npu_tensor([max_token], torch.int32),
+            "slot_to_token": torch.full(
+                (num_reqs, capacity), -1, dtype=torch.int32, device=self.device
+            ),
+            "lru_slots": torch.arange(capacity, dtype=torch.int32).view(1, -1).to(self.device),
+            "current_slots": torch.full(
+                (num_reqs, topk), -1, dtype=torch.int32, device=self.device
+            ),
+            "miss_count": torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+            "miss_tokens": torch.full(
+                (num_reqs, topk), -1, dtype=torch.int32, device=self.device
+            ),
+            "miss_slots": torch.full(
+                (num_reqs, topk), -1, dtype=torch.int32, device=self.device
+            ),
+            "token_mark": torch.zeros((8, max_token), dtype=torch.int32, device=self.device),
+            "token_pos": torch.full(
+                (8, max_token), -1, dtype=torch.int32, device=self.device
+            ),
+            "epochs": torch.zeros(8, dtype=torch.int32, device=self.device),
+        }
+
+    def run_production_lru(self, state):
+        return offload.lru_resident_compact(
+            state["req_ids"],
+            state["last_req_ids"],
+            state["topk_indices"],
+            state["stable_prefix"],
+            state["slot_to_token"],
+            state["lru_slots"],
+            state["current_slots"],
+            state["miss_count"],
+            state["miss_tokens"],
+            state["miss_slots"],
+            state["token_mark"],
+            state["token_pos"],
+            state["epochs"],
+            state["num_reqs"],
+            state["topk"],
+            state["capacity"],
+            state["max_token"],
+            self.device,
+        )
+
+    @staticmethod
+    def snapshot_external_lru_state(state):
+        """Copy every externally visible Compact output after NPU sync."""
+        names = (
+            "last_req_ids",
+            "slot_to_token",
+            "lru_slots",
+            "current_slots",
+            "miss_count",
+            "miss_tokens",
+            "miss_slots",
+        )
+        return {name: state[name].cpu().tolist() for name in names}
+
     def test_lru_compact(self):
         num_reqs, topk, capacity, max_token = 1, 3, 4, 128
         req_ids = self.npu_tensor([10], torch.int64)
@@ -108,27 +177,6 @@ class TestA5SimtOperators(unittest.TestCase):
             self.skipTest("install simt_lru/simt_all with the production phased Compact")
 
         num_reqs, topk, capacity, max_token = 1, 2048, 4096, 4096
-        req_ids = self.npu_tensor([20260806], torch.int64)
-        last_req_ids = self.npu_tensor([-1], torch.int64)
-        topk_cpu = torch.arange(topk, dtype=torch.int32).view(1, -1)
-        topk_indices = topk_cpu.to(self.device)
-        stable_prefix = self.npu_tensor([max_token], torch.int32)
-        slot_to_token = torch.full(
-            (num_reqs, capacity), -1, dtype=torch.int32, device=self.device
-        )
-        lru_slots = torch.arange(capacity, dtype=torch.int32).view(1, -1).to(self.device)
-        current_slots = torch.full(
-            (num_reqs, topk), -1, dtype=torch.int32, device=self.device
-        )
-        miss_count = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
-        miss_tokens = torch.full(
-            (num_reqs, topk), -1, dtype=torch.int32, device=self.device
-        )
-        miss_slots = torch.full_like(miss_tokens, -1)
-        token_mark = torch.zeros((8, max_token), dtype=torch.int32, device=self.device)
-        token_pos = torch.full_like(token_mark, -1)
-        epochs = torch.zeros(8, dtype=torch.int32, device=self.device)
-
         expected_lru = torch.cat(
             (torch.arange(topk, capacity, dtype=torch.int32), torch.arange(topk, dtype=torch.int32))
         ).view(1, -1)
@@ -137,55 +185,73 @@ class TestA5SimtOperators(unittest.TestCase):
         ).view(1, -1)
         repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
         synchronized_latencies_ms = []
+        baseline = None
 
         for repeat in range(repeats):
+            # Recreate every input, output, and workspace.  Reusing the prior
+            # result would turn repetitions 2..N into all-hit state transitions
+            # and would not test same-input device determinism.
+            state = self.new_production_lru_state()
             started = time.perf_counter()
-            self.assertEqual(
-                offload.lru_resident_compact(
-                    req_ids,
-                    last_req_ids,
-                    topk_indices,
-                    stable_prefix,
-                    slot_to_token,
-                    lru_slots,
-                    current_slots,
-                    miss_count,
-                    miss_tokens,
-                    miss_slots,
-                    token_mark,
-                    token_pos,
-                    epochs,
-                    num_reqs,
-                    topk,
-                    capacity,
-                    max_token,
-                    self.device,
-                ),
-                0,
-            )
+            self.assertEqual(self.run_production_lru(state), 0)
             # Device execution is asynchronous.  A timeout must be attributed
             # to this exact invocation before any following test can run.
             torch.npu.synchronize()
             synchronized_latencies_ms.append((time.perf_counter() - started) * 1000.0)
 
-            self.assertEqual(current_slots.cpu().tolist(), [list(range(topk))])
-            self.assertEqual(slot_to_token.cpu().tolist(), expected_slot_to_token.tolist())
-            self.assertEqual(lru_slots.cpu().tolist(), expected_lru.tolist())
-            if repeat == 0:
-                self.assertEqual(miss_count.cpu().tolist(), [topk])
-                self.assertEqual(miss_tokens.cpu().tolist(), [list(range(topk))])
-                self.assertEqual(miss_slots.cpu().tolist(), [list(range(topk))])
+            snapshot = self.snapshot_external_lru_state(state)
+            self.assertEqual(snapshot["last_req_ids"], [20260806])
+            self.assertEqual(snapshot["current_slots"], [list(range(topk))])
+            self.assertEqual(snapshot["slot_to_token"], expected_slot_to_token.tolist())
+            self.assertEqual(snapshot["lru_slots"], expected_lru.tolist())
+            self.assertEqual(snapshot["miss_count"], [topk])
+            self.assertEqual(snapshot["miss_tokens"], [list(range(topk))])
+            self.assertEqual(snapshot["miss_slots"], [list(range(topk))])
+            if baseline is None:
+                baseline = snapshot
             else:
-                self.assertEqual(miss_count.cpu().tolist(), [0])
+                self.assertEqual(snapshot, baseline)
 
         print(
-            "PRODUCTION_SIMT_LRU_PASS "
+            "PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS "
             f"num_reqs={num_reqs} topk={topk} capacity={capacity} "
             f"max_token={max_token} repeats={repeats} "
             f"mean_submit_sync_ms={sum(synchronized_latencies_ms) / repeats:.3f} "
             f"max_submit_sync_ms={max(synchronized_latencies_ms):.3f}",
             flush=True,
         )
+
+    def test_lru_compact_production_shape_all_miss_then_hit(self):
+        if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
+            self.skipTest("install simt_lru/simt_all with the production phased Compact")
+
+        state = self.new_production_lru_state()
+        topk = state["topk"]
+        capacity = state["capacity"]
+        expected_lru = [list(range(topk, capacity)) + list(range(topk))]
+        expected_slot_to_token = [list(range(topk)) + [-1] * (capacity - topk)]
+
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()
+        first = self.snapshot_external_lru_state(state)
+        self.assertEqual(first["last_req_ids"], [20260806])
+        self.assertEqual(first["slot_to_token"], expected_slot_to_token)
+        self.assertEqual(first["lru_slots"], expected_lru)
+        self.assertEqual(first["current_slots"], [list(range(topk))])
+        self.assertEqual(first["miss_count"], [topk])
+        self.assertEqual(first["miss_tokens"], [list(range(topk))])
+        self.assertEqual(first["miss_slots"], [list(range(topk))])
+
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()
+        second = self.snapshot_external_lru_state(state)
+        self.assertEqual(second["last_req_ids"], [20260806])
+        self.assertEqual(second["slot_to_token"], expected_slot_to_token)
+        self.assertEqual(second["lru_slots"], expected_lru)
+        self.assertEqual(second["current_slots"], [list(range(topk))])
+        self.assertEqual(second["miss_count"], [0])
+        self.assertEqual(second["miss_tokens"], [[-1] * topk])
+        self.assertEqual(second["miss_slots"], [[-1] * topk])
 
     def test_lru_compact_duplicate_compat_semantics(self):
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":

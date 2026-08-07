@@ -22,6 +22,8 @@ Consequently this is an offline validation report, not an A5 pass report.
 | production-shape CPU oracle determinism | PASS, 100/100 identical states |
 | production source has no predecessor-scan loop in default phased section | PASS |
 | original colleague kernel retained | PASS, `OffloadOpsLruCompactLegacy` |
+| exact dynamic-symbol validation | PASS, `nm --defined-only` plus exact final-field match |
+| legacy fallback diagnostic | PASS, `[SIMT_LRU_FALLBACK]` with all dimensions |
 | public `OffloadOpsLruCompact` ABI | unchanged |
 | AIV/DataCopyPad SparseCopy and registered Host mapping | unchanged |
 | SIMT Resident Addrs source | unchanged |
@@ -72,6 +74,13 @@ barrier/scan primitive is proven on the target server.
   non-negative slot scratch values.
 - Submits rows one at a time so separate private SIMT DCaches do not write
   adjacent request rows concurrently.
+- Rejects prefix-only `nm` matches, so `OffloadOpsLruCompactLegacy` can no
+  longer satisfy the required `OffloadOpsLruCompact` installation check.
+- The production device stress test now recreates every tensor and workspace
+  for each iteration and compares all seven external outputs, instead of
+  turning repetitions 2..100 into all-hit state transitions.
+- Unsupported production shapes emit `[SIMT_LRU_FALLBACK]` before launching
+  the retained thread-per-row implementation.
 
 ### Server confirmation required
 
@@ -84,4 +93,3 @@ barrier/scan primitive is proven on the target server.
 The server commands and pass markers are in
 `SIMT_REGISTERED_HOST_TEST_PLAN.md`.  A 507034/507035 must terminate the test
 process; recover/restart the device environment before running another case.
-

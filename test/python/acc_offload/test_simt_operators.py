@@ -369,6 +369,7 @@ def test_production_simt_source_contract():
         assert symbol in production
     assert "OffloadLruCompactLegacySimtOps" in source
     assert "OffloadOpsLruCompactLegacy" in source
+    assert "[SIMT_LRU_FALLBACK]" in source
     assert "topk <= max_token - 2" in source
     assert "LRU_COMPACT_MAX_THREADS_PER_BLOCK" in source
     assert "for (int64_t prior" not in production
@@ -412,6 +413,9 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
     assert "reject_device_symbol" in install
+    assert "has_exact_device_symbol" in install
+    assert 'nm -D --defined-only "${library}"' in install
+    assert '$NF == expected' in install
     assert "readelf -d libmf_hybm_accoffload.so" in install
     for required_artifact in (
         "libmf_hybm_accoffload.so",
@@ -428,6 +432,19 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "address + offset" in npu_test
     assert 'if self.kernel_mode == "simt_all"' in npu_test
     assert "SIMT scalar LD/ST to registered Host DVA is unsupported" in npu_test
+    assert "new_production_lru_state" in npu_test
+    assert "snapshot_external_lru_state" in npu_test
+    assert "PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS" in npu_test
+    for external_state in (
+        "last_req_ids",
+        "slot_to_token",
+        "lru_slots",
+        "current_slots",
+        "miss_count",
+        "miss_tokens",
+        "miss_slots",
+    ):
+        assert f'"{external_state}"' in npu_test
 
     operators = repo / "src/acc_offload/csrc/operators"
     for name in ("acc_offload_lru_compact_simt.cpp", "acc_offload_lru_resident_addrs_simt.cpp",

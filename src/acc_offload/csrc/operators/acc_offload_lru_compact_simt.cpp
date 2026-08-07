@@ -12,6 +12,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include "simt_api/asc_simt.h"
 
 namespace {
@@ -580,6 +581,12 @@ extern "C" void OffloadOpsLruCompact(
     uint64_t epochs, int64_t num_reqs, int64_t topk, int64_t capacity, int64_t max_token, void *stream)
 {
     if (!CanUseProductionPhasedLru(num_reqs, topk, capacity, max_token)) {
+        std::fprintf(stderr,
+            "[SIMT_LRU_FALLBACK] using legacy thread-per-row Compact: "
+            "num_reqs=%lld topk=%lld capacity=%lld max_token=%lld\n",
+            static_cast<long long>(num_reqs), static_cast<long long>(topk),
+            static_cast<long long>(capacity), static_cast<long long>(max_token));
+        std::fflush(stderr);
         LaunchLegacyLruCompact(req_ids, last_req_ids, topk_indices, stable_prefix_lens,
             slot_to_token, lru_slots, current_slots, miss_count, miss_tokens, miss_slots,
             token_mark_workspace, token_pos_workspace, epochs, num_reqs, topk,
