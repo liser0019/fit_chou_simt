@@ -59,7 +59,7 @@ bisheng -x asc "${device_source}" -fPIC -c -O2 \
 
 bisheng -shared -fPIC -O2 "${device_object}" -o "${device_library}"
 
-echo "[88 KiB Probe] compiling one contiguous UB workspace (no double buffering)"
+echo "[88 KiB Probe] compiling an explicitly sized extern dynamic-UB workspace"
 bisheng -x asc "${capacity_source}" -fPIC -c -O2 \
     --cce-aicore-arch="${mixed_aiv_arch}" \
     -I"${cann_arch_root}/asc/include" \
@@ -133,8 +133,11 @@ printf '%s\n' \
     "device_library=${device_library}" \
     "runner=${runner}" \
     "capacity_probe_payload_bytes=90112" \
-    "capacity_probe_workspace_buffers=1" \
-    "capacity_probe_vf_addresses=outer_subtensor_slot_to_token" \
+    "capacity_probe_allocation=extern_dynamic_ub" \
+    "capacity_probe_launch_dyn_ub_bytes=90112" \
+    "capacity_probe_workspace_buffers=0" \
+    "capacity_probe_vf_addresses=one_dynamic_ub_base" \
+    "capacity_probe_touched_regions=topk,slot_to_token" \
     "capacity_probe_double_buffer=false" \
     "capacity_probe_library=${capacity_library}" \
     "capacity_probe_runner=${capacity_runner}" \

@@ -72,10 +72,11 @@ through `SPLIT_CORE_VEC`; the mixed CANN production operators likewise use an
 AIV outer kernel. This compiler choice still requires confirmation with the
 exact Bisheng 15.0.5 installation on the A5 server.
 
-Probe C uses `TPipe::InitBuffer` for a fixed 1024-byte UB allocation. It does
-not request Host-supplied dynamic UB. Consequently its launch is
-`<<<1, nullptr, stream>>>`, matching existing AIV operators in this project;
-the second argument is not being used as a pure-SIMT dynamic-UB size.
+Probe C uses `TPipe::InitBuffer` for a fixed 1024-byte UB allocation. The
+production-shape probe deliberately uses a different, documented mixed-kernel
+allocation model: one `extern __ubuf__` dynamic array sized by the second
+kernel-launch argument. The two allocation methods are not mixed in one
+kernel.
 
 ## Build and static verification on the A5 server
 
@@ -136,16 +137,24 @@ to the CPU and checked.
 If a device exception such as 507034/507035 occurs, stop subsequent NPU tests,
 save the log, and restore the device/container before retrying.
 
-## Production-shape 88 KiB capacity/copy probe
+## Production-shape 88 KiB dynamic-UB declaration/copy probe
 
-The second probe allocates one contiguous 88 KiB `TBuf`. Threads in the one
-SIMT VF invocation share this workspace; it is not replicated per thread. This
-iteration asks the outer AscendC kernel to create only the `slot_to_token`
-sub-LocalTensor at the nonzero 8 KiB offset and pass its `GetPhyAddr()` value as
-the VF's only UB pointer. The VF performs no UB pointer arithmetic. All seven
-regions still participate in MTE2/MTE3 copies, but only `slot_to_token` is
-expected to change. There is
-deliberately no `TQue` and no double buffering.
+The second probe no longer allocates its workspace with `TPipe::InitBuffer`.
+It follows the CANN mixed SIMD+SIMT dynamic-memory model directly:
+
+```cpp
+extern __ubuf__ int32_t workspace[];
+
+MixedVfUb88kProbeKernel<<<1, 88 * 1024, stream>>>(...);
+```
+
+There is exactly one dynamic-UB allocation method, one UB base passed to the
+VF, and no `TBuf`, `TQue`, `LocalMemAllocator`, or double buffering. Because
+the 88 KiB GM and UB payloads are contiguous and 32-byte aligned, the probe
+uses one raw MTE2 `copy_gm_to_ubuf` and one raw MTE3 `copy_ubuf_to_gm`; padding
+is unnecessary. The server-validated `MTE2_V -> asc_vf_call -> V_MTE3`
+synchronization remains unchanged. The VF increments `topk` and
+`slot_to_token`; every other region must be copied without modification.
 
 | Buffer | UB range | Payload |
 | --- | ---: | ---: |
@@ -157,19 +166,19 @@ deliberately no `TQue` and no double buffering.
 | `token_mark` | 56-72 KiB | 16 KiB |
 | `token_pos` | 72-88 KiB | 16 KiB |
 
-The hardware UB total being 256 KiB does not prove that all 256 KiB is
-available to user LocalTensor payloads. Compiler bookkeeping, alignment,
-temporary resources, and SIMT DCache sharing still apply. Consequently the
-88 KiB probe's Bisheng resource allocation and runtime result are
+The mixed-programming UB model reserves 8 KiB and requires at least 32 KiB for
+SIMT Data Cache. The 88 KiB request is below the documented maximum dynamic-UB
+budget when no static UB is declared, but Bisheng acceptance and runtime
+behavior on the exact CANN 9.1.0/A5 environment remain
 `NEEDS_SERVER_CONFIRMATION`.
 
 ## Result status
 
 The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) was reported as
-passing 1000 cases on the target A5 server. A subsequent seven-`TBuf` 88 KiB
-experiment compiled, and succeeded when the VF touched only the first buffer,
-but raised 507035 when it also touched another independent `TBuf`. A following
-single-allocation/two-outer-derived-address test also raised 507035. The current
-single nonzero-offset address variant distinguishes an address-range problem
-from a multiple-UB-argument problem; its runtime status is
-`NEEDS_SERVER_CONFIRMATION`. Production Plan remains unchanged.
+passing 1000 cases on the target A5 server. Later 88 KiB variants that used
+`TPipe::InitBuffer` while launching with a null dynamic-UB argument raised
+507035 when the VF accessed a nonzero region. Those pointer/offset bisections
+are now paused: they did not first establish the documented 88 KiB dynamic-UB
+launch allocation. This probe tests that more fundamental contract. Its
+compile and runtime status are `NEEDS_SERVER_CONFIRMATION`; the production
+mixed Plan remains unchanged.

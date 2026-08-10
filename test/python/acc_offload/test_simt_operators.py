@@ -424,13 +424,16 @@ def test_mixed_ub_plan_source_contract():
     assert "HardEvent::MTE2_V" in probe
     assert "HardEvent::V_MTE3" in probe
     assert "TQue<" not in probe
-    assert probe.count("pipe_.InitBuffer(") == 1
-    assert probe.count(".GetPhyAddr()") == 1
-    probe_vf = probe.split("class MixedVfUb88kProbe", maxsplit=1)[0]
-    assert "workspace +" not in probe_vf
-    assert "inline void TouchSlotToToken(" in probe_vf
-    assert "__ubuf__ int32_t *slotToToken" in probe_vf
-    assert "__ubuf__ int32_t *topk" not in probe_vf
+    assert ".InitBuffer(" not in probe
+    assert "LocalMemAllocator allocator" not in probe
+    assert "extern __ubuf__ int32_t workspace[]" in probe
+    assert "copy_gm_to_ubuf(workspace" in probe
+    assert "copy_ubuf_to_gm(outputPtr, workspace" in probe
+    assert "inline void TouchTopkAndSlotToToken(" in probe
+    assert "__ubuf__ int32_t *workspace" in probe
+    assert "workspace[TOPK_OFFSET + pos]" in probe
+    assert "workspace[SLOT_TO_TOKEN_OFFSET + pos]" in probe
+    assert "<<<1, MemFabricProbe::PROBE_UB_BYTES, stream>>>" in probe
     assert "reinterpret_cast<GM_ADDR>(input)" not in probe
     assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe
 

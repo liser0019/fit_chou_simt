@@ -4,12 +4,13 @@ All items in this document are `NEEDS_SERVER_CONFIRMATION`. The implementation
 was prepared without CANN/Bisheng or an Ascend device and must not be described
 as compiled, correct, or faster until the server records the results below.
 
-The current 88 KiB probe uses one contiguous `TBuf`. The outer AscendC kernel
-derives only the `slot_to_token` sub-LocalTensor address at 8 KiB and passes it
-as the VF's only UB pointer; the VF performs no pointer arithmetic. The prior
-single-allocation test that passed both offset-zero and offset-8-KiB addresses
-raised 507035. This experiment distinguishes a nonzero-address problem from a
-multiple-UB-argument problem.
+The current 88 KiB probe uses the documented mixed-kernel dynamic-UB contract:
+one `extern __ubuf__` workspace and a launch-time `dyn_ub_size` of 90112 bytes.
+It deliberately does not use `TPipe::InitBuffer` or `LocalMemAllocator`, because
+those dynamic-memory allocation approaches share a base and must not be mixed.
+The VF receives one UB base and modifies the `topk` and `slot_to_token` regions.
+This replaces the earlier pointer/offset bisections, which had not first
+declared the 88 KiB launch-time dynamic-UB allocation.
 
 ## 1. Start with the UB probes
 
@@ -35,7 +36,7 @@ MIXED_VF_UB_PROBE_PASS
 MIXED_VF_UB_88K_PROBE_PASS
 ```
 
-Stop if this single-nonzero-address 88 KiB probe fails to compile, reports an UB resource error, or
+Stop if this explicitly sized dynamic-UB probe fails to compile, reports a UB resource error, or
 raises a device exception. Save the complete Bisheng/runtime log. Do not run
 the production mixed Plan in the same failed device context.
 
@@ -100,9 +101,11 @@ python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub.log
 ```
 
-Do not enable the production `mixed_ub` backend merely because this address
-probe was built. First require its runtime PASS; then update the production VF
-to use outer-derived addresses for all seven regions in a follow-up commit.
+Do not enable the production `mixed_ub` backend merely because this probe was
+built. First require runtime PASS. The production mixed Plan still uses its
+previous `TPipe::InitBuffer` implementation and is intentionally unchanged in
+this commit; converting it to explicit dynamic UB is a separate, evidence-based
+follow-up.
 
 The production-shape tests compare all public outputs over fresh and stateful
 runs. Mixed mode must not print `SIMT_LRU_PLAN_FALLBACK` for
