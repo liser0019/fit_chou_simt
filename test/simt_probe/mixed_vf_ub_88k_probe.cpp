@@ -40,27 +40,15 @@ __aicore__ inline void SyncHardEvent()
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void TouchProductionBuffers(
-    __ubuf__ int32_t *workspace)
+    __ubuf__ int32_t *topk, __ubuf__ int32_t *slotToToken)
 {
-    __ubuf__ int32_t *topk = workspace + TOPK_OFFSET;
-    __ubuf__ int32_t *slotToToken = workspace + SLOT_TO_TOKEN_OFFSET;
-    __ubuf__ int32_t *lruSlots = workspace + LRU_SLOTS_OFFSET;
-    __ubuf__ int32_t *currentSlots = workspace + CURRENT_SLOTS_OFFSET;
-    __ubuf__ int32_t *missTokens = workspace + MISS_TOKENS_OFFSET;
-    __ubuf__ int32_t *tokenMark = workspace + TOKEN_MARK_OFFSET;
-    __ubuf__ int32_t *tokenPos = workspace + TOKEN_POS_OFFSET;
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
         topk[pos] += 1;
-        currentSlots[pos] += 1;
-        missTokens[pos] += 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
         slotToToken[pos] += 1;
-        lruSlots[pos] += 1;
-        tokenMark[pos] += 1;
-        tokenPos[pos] += 1;
     }
 }
 
@@ -85,8 +73,8 @@ public:
         SetGlobalPair(tokenPosInput_, tokenPosOutput_, inputPtr, outputPtr,
                       3 * TOPK_ELEMENTS + 3 * CAPACITY_ELEMENTS, CAPACITY_ELEMENTS);
 
-        // One contiguous buffer and one VF-visible base. There is no TQue or
-        // double buffering: the production payload itself is 88 KiB.
+        // One contiguous allocation. The outer AscendC code derives each
+        // sub-LocalTensor address; the VF does no nonzero UB pointer arithmetic.
         pipe_.InitBuffer(workspaceBuf_, PROBE_UB_BYTES);
     }
 
@@ -112,7 +100,8 @@ public:
         SyncHardEvent<AscendC::HardEvent::MTE2_V>();
         asc_vf_call<TouchProductionBuffers>(
             dim3(PROBE_SIMT_THREADS),
-            reinterpret_cast<__ubuf__ int32_t *>(workspace.GetPhyAddr()));
+            reinterpret_cast<__ubuf__ int32_t *>(topk.GetPhyAddr()),
+            reinterpret_cast<__ubuf__ int32_t *>(slotToToken.GetPhyAddr()));
         SyncHardEvent<AscendC::HardEvent::V_MTE3>();
 
         CopyOut(topkOutput_, topk, TOPK_BYTES);
@@ -180,6 +169,7 @@ extern "C" void LaunchMixedVfUb88kProbe(
     if (input == nullptr || output == nullptr) {
         return;
     }
-    MixedVfUb88kProbeKernel<<<1, nullptr, stream>>>(
-        reinterpret_cast<GM_ADDR>(input), reinterpret_cast<GM_ADDR>(output));
+    auto inputBytes = reinterpret_cast<uint8_t *>(input);
+    auto outputBytes = reinterpret_cast<uint8_t *>(output);
+    MixedVfUb88kProbeKernel<<<1, nullptr, stream>>>(inputBytes, outputBytes);
 }

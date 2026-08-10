@@ -425,8 +425,12 @@ def test_mixed_ub_plan_source_contract():
     assert "HardEvent::V_MTE3" in probe
     assert "TQue<" not in probe
     assert probe.count("pipe_.InitBuffer(") == 1
-    assert probe.count("workspace.GetPhyAddr()") == 1
-    assert "workspace + CURRENT_SLOTS_OFFSET" in probe
+    assert probe.count(".GetPhyAddr()") == 2
+    probe_vf = probe.split("class MixedVfUb88kProbe", maxsplit=1)[0]
+    assert "workspace +" not in probe_vf
+    assert "__ubuf__ int32_t *topk, __ubuf__ int32_t *slotToToken" in probe_vf
+    assert "reinterpret_cast<GM_ADDR>(input)" not in probe
+    assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe
 
 
 def test_a5_build_selects_per_operator_modes_and_launch_shape():

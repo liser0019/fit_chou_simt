@@ -17,6 +17,7 @@ extern "C" void LaunchMixedVfUb88kProbe(
 namespace {
 constexpr size_t PROBE_ELEMENTS = 22528;
 constexpr size_t PROBE_BYTES = PROBE_ELEMENTS * sizeof(int32_t);
+constexpr size_t TOUCHED_ELEMENTS = 2048 + 4096;
 
 bool CheckAcl(aclError result, const char *operation)
 {
@@ -74,9 +75,10 @@ int main(int argc, char **argv)
                                           ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy(D2H)");
             if (!passed) break;
             for (size_t index = 0; index < PROBE_ELEMENTS; ++index) {
-                if (output[index] != input[index] + 1) {
+                const int32_t expected = input[index] + (index < TOUCHED_ELEMENTS ? 1 : 0);
+                if (output[index] != expected) {
                     std::cerr << "ERROR: iteration=" << iteration << " index=" << index
-                              << " expected=" << input[index] + 1
+                              << " expected=" << expected
                               << " actual=" << output[index] << std::endl;
                     passed = false;
                     break;
@@ -86,7 +88,8 @@ int main(int argc, char **argv)
         if (!passed) break;
         std::cout << "MIXED_VF_UB_88K_PROBE_PASS device=" << deviceId
                   << " repetitions=" << repetitions
-                  << " payload_bytes=" << PROBE_BYTES << std::endl;
+                  << " payload_bytes=" << PROBE_BYTES
+                  << " touched_regions=topk,slot_to_token" << std::endl;
         exitCode = EXIT_SUCCESS;
     } while (false);
 

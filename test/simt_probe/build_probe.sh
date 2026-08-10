@@ -134,6 +134,7 @@ printf '%s\n' \
     "runner=${runner}" \
     "capacity_probe_payload_bytes=90112" \
     "capacity_probe_workspace_buffers=1" \
+    "capacity_probe_vf_addresses=outer_subtensor_topk,outer_subtensor_slot_to_token" \
     "capacity_probe_double_buffer=false" \
     "capacity_probe_library=${capacity_library}" \
     "capacity_probe_runner=${capacity_runner}" \
