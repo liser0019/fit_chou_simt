@@ -114,7 +114,7 @@ Do not proceed to runtime if compilation, linking, or dependency checks fail.
 In particular, save the complete Bisheng/cce-ld output if it reports multiple
 launch kinds.
 
-## Runtime verification
+## Runtime status
 
 After the build passes, use a fresh NPU process/context:
 
@@ -123,21 +123,31 @@ export PROBE_OUTPUT_DIR=/workspace/build/mixed_vf_ub_probe
 bash test/simt_probe/run_probe.sh 0 100
 ```
 
-Expected terminal marker:
+The small Probe C remains expected to pass:
 
 ```text
 MIXED_VF_UB_PROBE_PASS device=0 repetitions=100 cases_per_repetition=10
-MIXED_VF_UB_88K_PROBE_PASS device=0 repetitions=100 dynamic_ub_bytes=90112
 ```
 
 The tested counts are `1, 7, 8, 31, 32, 33, 127, 128, 255, 256` int32
 elements. Every kernel invocation is synchronized before its output is copied
 to the CPU and checked.
 
+The current 88 KiB MTE3 probe is retained as unresolved failure evidence. On
+the target server it built and completed without 507035, but validation
+reported:
+
+```text
+ERROR: iteration=0 index=0 expected=1 actual=0
+```
+
+It is not a gate for the production mixed Plan, whose output path now uses
+direct SIMT GM stores rather than MTE3.
+
 If a device exception such as 507034/507035 occurs, stop subsequent NPU tests,
 save the log, and restore the device/container before retrying.
 
-## Production-shape 88 KiB dynamic-UB declaration/copy probe
+## Production-shape 88 KiB dynamic-UB and MTE3 history
 
 The second probe no longer allocates its workspace with `TPipe::InitBuffer`.
 It follows the CANN mixed SIMD+SIMT dynamic-memory model directly:
@@ -180,9 +190,11 @@ installation accepts and executes this 88 KiB call remains
 | `token_pos` | 72-88 KiB | 16 KiB |
 
 The mixed-programming UB model reserves 8 KiB and requires at least 32 KiB for
-SIMT Data Cache. The explicit 88 KiB dynamic-UB allocation and full-range VF
-access have passed 1 and 100 repetitions on the target A5 server. Only the new
-MTE3 API call in this revision remains `NEEDS_SERVER_CONFIRMATION`.
+SIMT Data Cache. The explicit 88 KiB dynamic-UB allocation, full-range VF
+access, and direct SIMT GM output passed 1 and 100 repetitions on the target
+A5 server. The later MTE3 output path did not expose the VF-updated contents;
+manual event IDs, `InitSocState`, and additional barriers did not change the
+zero output. MTE3 investigation is therefore frozen for this experiment.
 
 ## Result status
 
@@ -198,7 +210,9 @@ passed both 1 and 100 repetitions while reading all seven regions across the
 complete 0-88 KiB range. Dynamic-UB declaration and addressing are therefore
 server-confirmed and no further offset, pointer, or `TBuf` bisection is planned.
 
-The current revision changes only the output path: the VF modifies the same
-validated dynamic UB in place and `asc_copy_ub2gm_align` performs the full
-88 KiB MTE3 copy. Its compile and runtime status are
-`NEEDS_SERVER_CONFIRMATION`; the production mixed Plan remains unchanged.
+The retained probe source exercises the unresolved MTE3 path so that the
+failure remains reproducible. Production now uses the already validated
+Gather-style route instead: MTE2 inputs into explicit dynamic UB, ordered SIMT
+planning in UB, and direct SIMT GM stores for state consumed by the following
+phases. Production compilation, correctness, cross-library same-stream
+visibility, and performance remain `NEEDS_SERVER_CONFIRMATION`.

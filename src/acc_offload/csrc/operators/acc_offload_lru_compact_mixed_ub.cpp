@@ -22,6 +22,8 @@ constexpr int32_t LRU_EPOCH_RESET_THRESHOLD = 1 << 30;
 constexpr int32_t LRU_INVALID_TOKEN = -1;
 constexpr uint32_t LRU_MIXED_TOPK_BYTES = LRU_MIXED_TOPK * sizeof(int32_t);
 constexpr uint32_t LRU_MIXED_CAPACITY_BYTES = LRU_MIXED_CAPACITY * sizeof(int32_t);
+constexpr uint32_t LRU_MIXED_TOPK_BLOCKS = LRU_MIXED_TOPK_BYTES / 32U;
+constexpr uint32_t LRU_MIXED_CAPACITY_BLOCKS = LRU_MIXED_CAPACITY_BYTES / 32U;
 constexpr uint32_t LRU_MIXED_UB_PAYLOAD_BYTES =
     3 * LRU_MIXED_TOPK_BYTES + 4 * LRU_MIXED_CAPACITY_BYTES;
 constexpr uint32_t TOPK_OFFSET = 0;
@@ -33,33 +35,33 @@ constexpr uint32_t TOKEN_MARK_OFFSET = MISS_TOKENS_OFFSET + LRU_MIXED_TOPK;
 constexpr uint32_t TOKEN_POS_OFFSET = TOKEN_MARK_OFFSET + LRU_MIXED_MAX_TOKEN;
 constexpr uint32_t WORKSPACE_ELEMENTS = TOKEN_POS_OFFSET + LRU_MIXED_MAX_TOKEN;
 
+static_assert(LRU_MIXED_TOPK_BYTES % 32U == 0,
+              "mixed Compact Top-K transfer must be 32-byte aligned");
+static_assert(LRU_MIXED_CAPACITY_BYTES % 32U == 0,
+              "mixed Compact capacity transfer must be 32-byte aligned");
 static_assert(LRU_MIXED_UB_PAYLOAD_BYTES == 88U * 1024U,
               "unexpected mixed Compact UB payload");
 static_assert(WORKSPACE_ELEMENTS * sizeof(int32_t) == LRU_MIXED_UB_PAYLOAD_BYTES,
               "mixed Compact UB offsets do not cover the payload");
 
-template<AscendC::HardEvent event>
-__aicore__ inline void SyncHardEvent()
-{
-    auto eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
-    AscendC::SetFlag<event>(eventId);
-    AscendC::WaitFlag<event>(eventId);
-}
-
 // Keep the production Plan's exact ordering and duplicate semantics. Only
 // logical thread zero executes; launching 128 lanes deliberately does not turn
 // this first experiment into a parallel LRU algorithm.
+//
+// Hot membership/classification state remains in UB. State consumed by the
+// following Assign/Rebuild kernels is written directly to GM by the ordering
+// thread. This follows the server-validated mixed Gather-style path and avoids
+// the unresolved SIMT-written-dynamic-UB -> MTE3 visibility path.
 __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompactPlanUbVf(
-    __ubuf__ int32_t *workspace, __gm__ int32_t *missCount,
-    __gm__ int32_t *epoch)
+    __ubuf__ int32_t *workspace, __gm__ int32_t *currentSlotsOut,
+    __gm__ int32_t *missCountOut, __gm__ int32_t *missTokensOut,
+    __gm__ int32_t *tokenMarkOut, __gm__ int32_t *tokenPosOut,
+    __gm__ int32_t *epochOut)
 {
     if (blockIdx.x != 0 || threadIdx.x != 0) {
         return;
     }
 
-    // One VF-visible UB base avoids passing physical addresses from separate
-    // TBuf allocations. Offsets are int32 elements and all begin on 8/16 KiB
-    // boundaries, hence also satisfy 32-byte alignment.
     __ubuf__ int32_t *topkIndices = workspace + TOPK_OFFSET;
     __ubuf__ int32_t *slotToToken = workspace + SLOT_TO_TOKEN_OFFSET;
     __ubuf__ int32_t *lruSlots = workspace + LRU_SLOTS_OFFSET;
@@ -68,7 +70,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
     __ubuf__ int32_t *tokenMark = workspace + TOKEN_MARK_OFFSET;
     __ubuf__ int32_t *tokenPos = workspace + TOKEN_POS_OFFSET;
 
-    int32_t previousEpoch = *epoch;
+    int32_t previousEpoch = *epochOut;
     int32_t currentEpoch = -2;
     if (previousEpoch >= -1 || previousEpoch <= 1 - LRU_EPOCH_RESET_THRESHOLD) {
         for (uint32_t token = 0; token < LRU_MIXED_MAX_TOKEN; ++token) {
@@ -78,8 +80,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
     } else {
         currentEpoch = previousEpoch - 1;
     }
-    *epoch = currentEpoch;
+    *epochOut = currentEpoch;
 
+    // Preserve the AIV/CPU compatibility rule: tokenPos records the first
+    // Top-K occurrence. Later duplicate positions remain independent misses.
     for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos) {
         int32_t token = topkIndices[pos];
         if (token >= 0 && token < static_cast<int32_t>(LRU_MIXED_MAX_TOKEN) &&
@@ -100,6 +104,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
             tokenMark[token] == currentEpoch) {
             int32_t pos = tokenPos[token];
             currentSlots[pos] = slot;
+            currentSlotsOut[pos] = slot;
             lruSlots[order] = -slot - 2;
         } else {
             lruSlots[order] = slot;
@@ -112,10 +117,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
         int32_t encoded = lruSlots[order];
         if (encoded <= -2) {
             int32_t slot = -encoded - 2;
-            tokenMark[LRU_MIXED_MAX_TOKEN - 1 - hitCount] = slot;
+            int32_t output = static_cast<int32_t>(LRU_MIXED_MAX_TOKEN) - 1 - hitCount;
+            tokenMark[output] = slot;
+            tokenMarkOut[output] = slot;
             ++hitCount;
         } else if (encoded >= 0 && encoded < static_cast<int32_t>(LRU_MIXED_CAPACITY)) {
             tokenMark[evictableCount] = encoded;
+            tokenMarkOut[evictableCount] = encoded;
             ++evictableCount;
         }
     }
@@ -127,120 +135,26 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
             currentSlots[pos] < 0) {
             missTokens[localMissCount] = token;
             tokenPos[localMissCount] = static_cast<int32_t>(pos);
+            missTokensOut[localMissCount] = token;
+            tokenPosOut[localMissCount] = static_cast<int32_t>(pos);
             ++localMissCount;
         }
     }
 
     int32_t assignCount = localMissCount < evictableCount ? localMissCount : evictableCount;
-    *missCount = assignCount;
+    *missCountOut = assignCount;
     tokenPos[LRU_MIXED_MAX_TOKEN - 2] = evictableCount;
     tokenPos[LRU_MIXED_MAX_TOKEN - 1] = hitCount;
+    tokenPosOut[LRU_MIXED_MAX_TOKEN - 2] = evictableCount;
+    tokenPosOut[LRU_MIXED_MAX_TOKEN - 1] = hitCount;
 }
 
-class LruCompactMixedUbKernel {
-public:
-    __aicore__ inline void Init(
-        GM_ADDR topkIndices, GM_ADDR slotToToken, GM_ADDR lruSlots,
-        GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
-        GM_ADDR tokenMark, GM_ADDR tokenPos, GM_ADDR epoch, int64_t row,
-        AscendC::TPipe *pipe)
-    {
-        pipe_ = pipe;
-        topkIndicesGm_.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(topkIndices) + row * LRU_MIXED_TOPK,
-            LRU_MIXED_TOPK);
-        slotToTokenGm_.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(slotToToken) + row * LRU_MIXED_CAPACITY,
-            LRU_MIXED_CAPACITY);
-        lruSlotsGm_.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(lruSlots) + row * LRU_MIXED_CAPACITY,
-            LRU_MIXED_CAPACITY);
-        currentSlotsGm_.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(currentSlots) + row * LRU_MIXED_TOPK,
-            LRU_MIXED_TOPK);
-        missTokensGm_.SetGlobalBuffer(
-            reinterpret_cast<__gm__ int32_t *>(missTokens) + row * LRU_MIXED_TOPK,
-            LRU_MIXED_TOPK);
-        missCountGm_ = reinterpret_cast<__gm__ int32_t *>(missCount) + row;
-        tokenMarkGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(tokenMark),
-                                     LRU_MIXED_MAX_TOKEN);
-        tokenPosGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(tokenPos),
-                                    LRU_MIXED_MAX_TOKEN);
-        epochGm_ = reinterpret_cast<__gm__ int32_t *>(epoch);
-
-        // One contiguous 88 KiB buffer. No TQue or double buffering is used.
-        // Actual A5 compiler resource acceptance remains
-        // NEEDS_SERVER_CONFIRMATION because 256 KiB is a hardware total, not
-        // a promise that all of it is available to LocalTensor payloads.
-        pipe_->InitBuffer(workspaceBuf_, LRU_MIXED_UB_PAYLOAD_BYTES);
-    }
-
-    __aicore__ inline void Process()
-    {
-        auto workspace = workspaceBuf_.Get<int32_t>();
-        auto topk = workspace[TOPK_OFFSET];
-        auto slotToToken = workspace[SLOT_TO_TOKEN_OFFSET];
-        auto lruSlots = workspace[LRU_SLOTS_OFFSET];
-        auto currentSlots = workspace[CURRENT_SLOTS_OFFSET];
-        auto missTokens = workspace[MISS_TOKENS_OFFSET];
-        auto tokenMark = workspace[TOKEN_MARK_OFFSET];
-        auto tokenPos = workspace[TOKEN_POS_OFFSET];
-
-        CopyIn(topk, topkIndicesGm_, LRU_MIXED_TOPK_BYTES);
-        CopyIn(slotToToken, slotToTokenGm_, LRU_MIXED_CAPACITY_BYTES);
-        CopyIn(lruSlots, lruSlotsGm_, LRU_MIXED_CAPACITY_BYTES);
-        CopyIn(currentSlots, currentSlotsGm_, LRU_MIXED_TOPK_BYTES);
-        CopyIn(missTokens, missTokensGm_, LRU_MIXED_TOPK_BYTES);
-        CopyIn(tokenMark, tokenMarkGm_, LRU_MIXED_CAPACITY_BYTES);
-        CopyIn(tokenPos, tokenPosGm_, LRU_MIXED_CAPACITY_BYTES);
-
-        // Server-validated Probe C ordering. DataSyncBarrier<UB> alone was
-        // insufficient for MTE2-produced data consumed by a SIMT VF.
-        SyncHardEvent<AscendC::HardEvent::MTE2_V>();
-        asc_vf_call<LruCompactPlanUbVf>(
-            dim3(LRU_MIXED_SIMT_THREADS),
-            reinterpret_cast<__ubuf__ int32_t *>(workspace.GetPhyAddr()),
-            missCountGm_, epochGm_);
-
-        SyncHardEvent<AscendC::HardEvent::V_MTE3>();
-        CopyOut(lruSlotsGm_, lruSlots, LRU_MIXED_CAPACITY_BYTES);
-        CopyOut(currentSlotsGm_, currentSlots, LRU_MIXED_TOPK_BYTES);
-        CopyOut(missTokensGm_, missTokens, LRU_MIXED_TOPK_BYTES);
-        CopyOut(tokenMarkGm_, tokenMark, LRU_MIXED_CAPACITY_BYTES);
-        CopyOut(tokenPosGm_, tokenPos, LRU_MIXED_CAPACITY_BYTES);
-        AscendC::PipeBarrier<PIPE_ALL>();
-    }
-
-private:
-    __aicore__ inline void CopyIn(
-        AscendC::LocalTensor<int32_t> local,
-        AscendC::GlobalTensor<int32_t> global, uint32_t bytes)
-    {
-        AscendC::DataCopyExtParams params{1, bytes, 0, 0, 0};
-        AscendC::DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
-        AscendC::DataCopyPad(local, global, params, pad);
-    }
-
-    __aicore__ inline void CopyOut(
-        AscendC::GlobalTensor<int32_t> global,
-        AscendC::LocalTensor<int32_t> local, uint32_t bytes)
-    {
-        AscendC::DataCopyExtParams params{1, bytes, 0, 0, 0};
-        AscendC::DataCopyPad(global, local, params);
-    }
-
-    AscendC::TPipe *pipe_ = nullptr;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> workspaceBuf_;
-    AscendC::GlobalTensor<int32_t> topkIndicesGm_;
-    AscendC::GlobalTensor<int32_t> slotToTokenGm_;
-    AscendC::GlobalTensor<int32_t> lruSlotsGm_;
-    AscendC::GlobalTensor<int32_t> currentSlotsGm_;
-    AscendC::GlobalTensor<int32_t> missTokensGm_;
-    AscendC::GlobalTensor<int32_t> tokenMarkGm_;
-    AscendC::GlobalTensor<int32_t> tokenPosGm_;
-    __gm__ int32_t *missCountGm_ = nullptr;
-    __gm__ int32_t *epochGm_ = nullptr;
-};
+__aicore__ inline void CopyGmToUb(
+    __ubuf__ int32_t *destination, __gm__ int32_t *source,
+    uint32_t blocks)
+{
+    copy_gm_to_ubuf(destination, source, 0, 1, blocks, 0, 0);
+}
 
 } // namespace
 
@@ -249,11 +163,54 @@ extern "C" __global__ __vector__ void OffloadLruCompactPlanMixedUbKernel(
     GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
     GM_ADDR tokenMark, GM_ADDR tokenPos, GM_ADDR epoch, int64_t row)
 {
-    AscendC::TPipe pipe;
-    LruCompactMixedUbKernel kernel;
-    kernel.Init(topkIndices, slotToToken, lruSlots, currentSlots, missCount,
-                missTokens, tokenMark, tokenPos, epoch, row, &pipe);
-    kernel.Process();
+    AscendC::InitSocState();
+    constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);
+
+    // The 88 KiB allocation is shared by this block's VF threads and is sized
+    // by the kernel launch's second argument. Do not combine this allocation
+    // with a second, framework-managed dynamic-memory allocation method.
+    extern __ubuf__ int32_t workspace[];
+
+    auto *topkIndicesRow = reinterpret_cast<__gm__ int32_t *>(topkIndices) +
+                           row * LRU_MIXED_TOPK;
+    auto *slotToTokenRow = reinterpret_cast<__gm__ int32_t *>(slotToToken) +
+                           row * LRU_MIXED_CAPACITY;
+    auto *lruSlotsRow = reinterpret_cast<__gm__ int32_t *>(lruSlots) +
+                        row * LRU_MIXED_CAPACITY;
+    auto *currentSlotsRow = reinterpret_cast<__gm__ int32_t *>(currentSlots) +
+                            row * LRU_MIXED_TOPK;
+    auto *missCountRow = reinterpret_cast<__gm__ int32_t *>(missCount) + row;
+    auto *missTokensRow = reinterpret_cast<__gm__ int32_t *>(missTokens) +
+                          row * LRU_MIXED_TOPK;
+    auto *tokenMarkRow = reinterpret_cast<__gm__ int32_t *>(tokenMark);
+    auto *tokenPosRow = reinterpret_cast<__gm__ int32_t *>(tokenPos);
+    auto *epochRow = reinterpret_cast<__gm__ int32_t *>(epoch);
+
+    CopyGmToUb(workspace + TOPK_OFFSET, topkIndicesRow, LRU_MIXED_TOPK_BLOCKS);
+    CopyGmToUb(workspace + SLOT_TO_TOKEN_OFFSET, slotToTokenRow,
+               LRU_MIXED_CAPACITY_BLOCKS);
+    CopyGmToUb(workspace + LRU_SLOTS_OFFSET, lruSlotsRow,
+               LRU_MIXED_CAPACITY_BLOCKS);
+    CopyGmToUb(workspace + CURRENT_SLOTS_OFFSET, currentSlotsRow,
+               LRU_MIXED_TOPK_BLOCKS);
+    CopyGmToUb(workspace + MISS_TOKENS_OFFSET, missTokensRow,
+               LRU_MIXED_TOPK_BLOCKS);
+    CopyGmToUb(workspace + TOKEN_MARK_OFFSET, tokenMarkRow,
+               LRU_MIXED_CAPACITY_BLOCKS);
+    CopyGmToUb(workspace + TOKEN_POS_OFFSET, tokenPosRow,
+               LRU_MIXED_CAPACITY_BLOCKS);
+
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
+
+    asc_vf_call<LruCompactPlanUbVf>(
+        dim3(LRU_MIXED_SIMT_THREADS), workspace, currentSlotsRow,
+        missCountRow, missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+
+    // NEEDS_SERVER_CONFIRMATION: the next pure-SIMT kernel is submitted on the
+    // same stream and must observe these direct SIMT GM stores. The 88 KiB A5
+    // probe already validated this output mechanism; production cross-library
+    // visibility and latency still require the server A/B.
 }
 
 extern "C" void OffloadOpsLruCompactPlanMixedUb(
@@ -274,7 +231,7 @@ extern "C" void OffloadOpsLruCompactPlanMixedUb(
                    workspaceIndex * max_token;
     auto *epoch = reinterpret_cast<int32_t *>(epochs) + workspaceIndex;
 
-    OffloadLruCompactPlanMixedUbKernel<<<1, nullptr, stream>>>(
+    OffloadLruCompactPlanMixedUbKernel<<<1, LRU_MIXED_UB_PAYLOAD_BYTES, stream>>>(
         reinterpret_cast<GM_ADDR>(topk_indices),
         reinterpret_cast<GM_ADDR>(slot_to_token),
         reinterpret_cast<GM_ADDR>(lru_slots),

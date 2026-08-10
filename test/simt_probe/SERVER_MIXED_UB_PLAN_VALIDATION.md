@@ -1,83 +1,76 @@
 # A5 mixed-UB Compact Plan server validation
 
-The dynamic-UB addressing facts below were confirmed on the target A5 server.
-The new `asc_copy_ub2gm_align` MTE3 path remains
-`NEEDS_SERVER_CONFIRMATION`: this implementation was prepared without local
-CANN/Bisheng or an Ascend device and must not be described as compiled or
-runtime-correct until the server records the results below.
+The production candidate now follows the A5-validated mixed Gather-style
+path:
 
-The current 88 KiB probe uses the documented mixed-kernel dynamic-UB contract:
-one `extern __ubuf__` workspace and a launch-time `dyn_ub_size` of 90112 bytes.
-It deliberately does not use `TPipe::InitBuffer` or `LocalMemAllocator`, because
-those dynamic-memory allocation approaches share a base and must not be mixed.
-The VF receives one UB base and accesses all seven production regions across
-the complete 0-88 KiB range. A direct-SIMT-GM-store revision passed 1 and 100
-repetitions on A5. This closes the earlier pointer/offset bisections, which had
-not first declared the 88 KiB launch-time dynamic-UB allocation.
+```text
+GM -> MTE2 -> 88 KiB explicit dynamic UB -> MTE2_V
+   -> one ordering SIMT thread -> direct SIMT GM stores
+```
 
-An earlier revision did not reach runtime: Bisheng rejected
-`copy_ubuf_to_gm` for the dav-c310 target feature. That does not determine
-whether UB-to-GM MTE3 works through the supported arch3510 API. The current
-probe instead uses `asc_copy_ub2gm_align`, as declared by the official SIMD C
-API for `int32_t` on the vector target.
+It deliberately does not depend on a SIMT-written-UB-to-MTE3 transfer. The
+MTE3 probe is retained as failure evidence, but it is no longer a prerequisite
+for production validation.
 
-The MTE3 probe keeps the already proven allocation and address path. It changes
-only the output mechanism: SIMT modifies the full workspace in place,
-`V_MTE3` establishes the dependency, and `asc_copy_ub2gm_align` copies the
-complete 88 KiB to GM. Do not resume 8 KiB/40 KiB, multiple-pointer, or
-`TPipe`-workspace bisections.
+## Confirmed A5 evidence
 
-## 1. Start with the UB probes
+On Ascend950PR with CANN 9.1.0 and Bisheng 15.0.5:
 
-Use a fresh device process/context and load CANN 9.1.0:
+- the small mixed VF/UB Probe C passed 1000 cases;
+- an `extern __ubuf__` workspace launched with `dyn_ub_size=90112` allowed
+  SIMT to read all seven production regions over the complete 0-88 KiB range;
+- the full-range dynamic-UB/direct-SIMT-GM-output probe passed 1 and 100
+  repetitions;
+- earlier 88 KiB `TPipe::InitBuffer` variants without launch-time dynamic UB
+  raised 507035 when a nonzero region was accessed;
+- the latest explicit-event MTE3 probe built and ran without a device
+  exception, but its copied output remained zero at index 0.
+
+The last result leaves SIMT-written dynamic UB -> MTE3 visibility unresolved.
+Do not resume offset, multi-pointer, barrier, or MTE3 API bisections as part of
+this Plan experiment.
+
+## Candidate implementation
+
+The mixed kernel is `dav-c310`, `__global__ __vector__`, and uses:
+
+```cpp
+extern __ubuf__ int32_t workspace[];
+Kernel<<<1, 90112, stream>>>(...);
+```
+
+It performs seven aligned MTE2 copies, waits on the explicit `MTE2_V` event,
+then launches a 128-lane VF in which only logical thread zero executes the
+existing ordered Plan. Hot membership, classification, and miss planning use
+UB. The thread writes only state consumed by Assign/Rebuild directly to GM:
+
+- hit entries in `current_slots`;
+- the evictable/hit lists in `token_mark`;
+- miss tokens and miss positions;
+- `miss_count`, the two Plan counts, and `epoch`.
+
+The encoded Plan-local `lru_slots` is not copied out: Rebuild overwrites every
+entry from the classification lists. Prepare has already initialized the
+remaining public output positions to `-1`.
+
+The stable `simt_gm` backend remains the default. Select the candidate with:
+
+```bash
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
+```
+
+Only `topk=2048`, `capacity=4096`, `max_token=4096` enters this backend. Other
+shapes log a fallback and use `simt_gm`.
+
+## 1. Build and install `simt_lru`
+
+Start with a healthy device context and load CANN 9.1.0:
 
 ```bash
 cd /workspace/src/fit_chou_simt_test_7d48d38
 source /usr/local/Ascend/cann-9.1.0/set_env.sh
 export CANN_ROOT=/usr/local/Ascend/cann-9.1.0
 export CANN_ARCH_ROOT=/usr/local/Ascend/cann-9.1.0/x86_64-linux
-export ASCEND_MIXED_AIV_ARCH=dav-c310
-
-bash test/simt_probe/build_probe.sh /workspace/build/mixed_vf_ub_probe
-export PROBE_OUTPUT_DIR=/workspace/build/mixed_vf_ub_probe
-bash test/simt_probe/run_probe.sh 0 100
-```
-
-Required markers are:
-
-```text
-MIXED_VF_UB_PROBES_BUILD_PASS
-MIXED_VF_UB_PROBE_PASS
-MIXED_VF_UB_88K_PROBE_PASS
-```
-
-Stop if this explicitly sized dynamic-UB probe fails to compile, reports a UB resource error, or
-raises a device exception. Save the complete Bisheng/runtime log. Do not run
-the production mixed Plan in the same failed device context.
-
-On success, verify the marker also records:
-
-```text
-modified_regions=all_seven_production_regions
-output_path=asc_copy_ub2gm_align
-```
-
-This proves the isolated path:
-
-```text
-GM -> MTE2 -> 88 KiB dynamic UB -> MTE2_V
-   -> SIMT in-place update -> V_MTE3
-   -> asc_copy_ub2gm_align -> GM
-```
-
-If compilation reports that `asc_copy_ub2gm_align` or `c_api/asc_simd.h` is
-not available in the installed CANN 9.1.0 package, save the exact header and
-target-feature diagnostics. Do not restore `copy_ubuf_to_gm` and do not modify
-the production Plan in response to this isolated failure.
-
-## 2. Build and install `simt_lru`
-
-```bash
 export SOC_VERSION=ascend950pr_957b
 export ASCEND_AIV_NPU_ARCH=dav-c310
 export ASCEND_SIMT_NPU_ARCH=dav-3510
@@ -93,13 +86,15 @@ RUN_PKG=$(find "$PWD/output" -maxdepth 1 -type f \
 test -n "$RUN_PKG"
 
 MF_ACC_OFFLOAD_KERNEL_IMPL=simt_lru \
-bash "$RUN_PKG" --install-path=/workspace/opt/simt_lru_mixed_ub
+bash "$RUN_PKG" --install-path=/workspace/opt/simt_lru_mixed_ub_direct_gm
 ```
 
-Source the generated `set_env.sh`, then inspect the manifest and linkage:
+This build and all following device results are `NEEDS_SERVER_CONFIRMATION`.
+
+## 2. Inspect libraries and manifest
 
 ```bash
-source /workspace/opt/simt_lru_mixed_ub/memfabric_hybrid/set_env.sh
+source /workspace/opt/simt_lru_mixed_ub_direct_gm/memfabric_hybrid/set_env.sh
 cat "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/acc_offload_kernel_impl.info"
 
 nm -D --defined-only \
@@ -114,13 +109,19 @@ readelf -d "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/libmf_hybm_accoffload.so"
 ldd "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/libmf_hybm_accoffload.so"
 ```
 
-Confirm there is no `not found`, both device libraries are `DT_NEEDED`, and
-the mixed Plan symbol exists only in the dav-c310 library.
+Require both device libraries as `DT_NEEDED`, `$ORIGIN`, no `not found`, and:
+
+```text
+mixed_ub_allocation=extern_dynamic_ub
+mixed_ub_output_path=simt_direct_gm
+mixed_ub_mte3=false
+```
+
+The mixed Plan symbol must exist only in the dav-c310 library.
 
 ## 3. Correctness A/B in separate processes
 
-The selector is cached once per process. Run the existing full-state suite in
-two new Python processes:
+The selector is cached once per process. Run the full-state suite twice:
 
 ```bash
 MF_RUN_A5_SIMT_TESTS=1 \
@@ -133,29 +134,22 @@ MF_RUN_A5_SIMT_TESTS=1 \
 MF_RUN_A5_SIMT_STRESS=1 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
-  2>&1 | tee /workspace/logs/lru_plan_mixed_ub.log
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_direct_gm.log
 ```
 
-Do not enable the production `mixed_ub` backend merely because this probe was
-built. First require runtime PASS. The production mixed Plan still uses its
-previous `TPipe::InitBuffer` implementation and is intentionally unchanged in
-this commit; converting it to explicit dynamic UB is a separate, evidence-based
-follow-up.
+For `1/2048/4096/4096`, mixed mode must not print
+`SIMT_LRU_PLAN_FALLBACK`. Compare every public state tensor, including fresh
+state, state continuation, duplicates, invalid tokens, epoch reset, all-hit,
+all-miss, and partial overlap cases.
 
-The production-shape tests compare all public outputs over fresh and stateful
-runs. Mixed mode must not print `SIMT_LRU_PLAN_FALLBACK` for
-`1/2048/4096/4096`. Small-shape tests are expected to fall back by design.
-
-The internal Plan post-state (`token_mark`, `token_pos`, encoded `lru_slots`,
-and `epoch` before Assign/Rebuild) is not exposed through the public API. If
-full-pipeline results diverge, add a dedicated internal runner before changing
-the algorithm; do not infer which phase failed from asynchronous submission
-logs alone.
+The critical server question is whether same-stream boundaries make direct VF
+GM stores visible to the following pure-SIMT Assign/Rebuild kernels. A mismatch
+must be diagnosed before changing algorithm semantics.
 
 ## 4. Registered-Host chain and vLLM
 
-Only after both suites pass, run the existing registered-Host three-operator
-test and then the existing vLLM launch twice, changing only:
+Only after both full-state suites pass, run the existing registered-Host
+three-operator chain and vLLM twice, changing only:
 
 ```bash
 export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
@@ -164,26 +158,26 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 ```
 
 Keep SparseCopy on AIV/DataCopyPad. Do not use `simt_all` for registered Host
-DVA. Verify HTTP 200, a live EngineCore after subsequent requests, and absence
-of 507034/507035.
+DVA. Require HTTP 200, a live EngineCore after subsequent requests, and no
+507034/507035.
 
 ## 5. Profiler A/B
 
-Use the same model, prompt (`2048` tokens), completion length, warmup, profiling
-window, and process lifecycle for both selectors. Record separately:
+Use identical model, prompt (2048 tokens), completion length, warmup,
+profiling window, and process lifecycle. Record:
 
-- old `OffloadLruCompactSimtOps` Plan duration;
+- old `OffloadLruCompactSimtOps` Plan duration (previously about 2.0-2.2 ms);
 - new `OffloadLruCompactPlanMixedUbKernel` duration;
 - total Compact duration;
 - end-to-end request latency.
 
-The first experiment answers only how much scalar-GM traffic contributed to
-the old ~2.2 ms Plan. Do not introduce parallel scan/prefix-sum changes until
-this controlled result is recorded.
+This experiment changes storage hierarchy and output mechanism, not Plan
+ordering or parallelism. Do not add prefix scans or parallel compaction until
+the controlled A/B is recorded.
 
 ## Failure handling
 
-After any 507034/507035 or vector-core exception, stop all later NPU tests,
-save the first-fault log, and restore the container/device before retrying.
-Cross-library same-stream visibility and mixed/AIV device-link compatibility
-remain `NEEDS_SERVER_CONFIRMATION` until these steps pass.
+After any 507034/507035 or vector-core exception, stop later NPU tests, save
+the first-fault log, and restore the container/device before retrying.
+Cross-library same-stream visibility, production correctness, and performance
+remain `NEEDS_SERVER_CONFIRMATION` until the steps above pass.

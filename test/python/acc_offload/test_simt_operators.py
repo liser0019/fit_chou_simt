@@ -392,14 +392,36 @@ def test_mixed_ub_plan_source_contract():
     assert "__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS)" in mixed
     assert "if (blockIdx.x != 0 || threadIdx.x != 0)" in mixed
     assert "HardEvent::MTE2_V" in mixed
-    assert "HardEvent::V_MTE3" in mixed
+    assert "HardEvent::V_MTE3" not in mixed
     assert "AscendC::DataSyncBarrier<" not in mixed
+    assert "AscendC::InitSocState();" in mixed
+    assert "constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);" in mixed
+    assert "AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);" in mixed
+    assert "AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);" in mixed
     assert "LRU_MIXED_UB_PAYLOAD_BYTES == 88U * 1024U" in mixed
+    assert "extern __ubuf__ int32_t workspace[]" in mixed
+    assert "<<<1, LRU_MIXED_UB_PAYLOAD_BYTES, stream>>>" in mixed
     assert "TQue<" not in mixed
-    assert "InitBuffer(workspaceBuf_, LRU_MIXED_UB_PAYLOAD_BYTES)" in mixed
-    assert mixed.count("pipe_->InitBuffer(") == 1
-    assert mixed.count("workspace.GetPhyAddr()") == 1
+    assert "TBuf<" not in mixed
+    assert "TPipe" not in mixed
+    assert "InitBuffer(" not in mixed
+    assert "LocalMemAllocator" not in mixed
+    assert "GetTPipePtr" not in mixed
+    assert "FetchEventID" not in mixed
+    assert "copy_gm_to_ubuf(" in mixed
+    assert "copy_ubuf_to_gm(" not in mixed
+    assert "asc_copy_ub2gm" not in mixed
     assert "workspace + CURRENT_SLOTS_OFFSET" in mixed
+    assert "currentSlotsOut[pos] = slot;" in mixed
+    assert "tokenMarkOut[output] = slot;" in mixed
+    assert "tokenMarkOut[evictableCount] = encoded;" in mixed
+    assert "missTokensOut[localMissCount] = token;" in mixed
+    assert "tokenPosOut[localMissCount] = static_cast<int32_t>(pos);" in mixed
+    assert "*missCountOut = assignCount;" in mixed
+    assert "*epochOut = currentEpoch;" in mixed
+    assert "tokenPosOut[LRU_MIXED_MAX_TOKEN - 2] = evictableCount;" in mixed
+    assert "tokenPosOut[LRU_MIXED_MAX_TOKEN - 1] = hitCount;" in mixed
+    assert "NEEDS_SERVER_CONFIRMATION" in mixed
     for ordered_loop in (
         "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",
         "for (uint32_t order = 0; order < LRU_MIXED_CAPACITY; ++order)",
@@ -508,8 +530,10 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "OffloadOpsLruCompactAfterMixedPlan" in install
     assert "MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN" in install
     assert 'echo "mixed_ub_payload_bytes=90112"' in install
-    assert 'echo "mixed_ub_workspace_buffers=1"' in install
+    assert 'echo "mixed_ub_allocation=extern_dynamic_ub"' in install
     assert 'echo "mixed_ub_double_buffer=false"' in install
+    assert 'echo "mixed_ub_output_path=simt_direct_gm"' in install
+    assert 'echo "mixed_ub_mte3=false"' in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
     assert "reject_device_symbol" in install

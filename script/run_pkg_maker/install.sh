@@ -687,8 +687,10 @@ function try_install_extend()
             echo "lru_plan_backends=simt_gm,mixed_ub"
             echo "lru_plan_default=simt_gm"
             echo "mixed_ub_payload_bytes=90112"
-            echo "mixed_ub_workspace_buffers=1"
+            echo "mixed_ub_allocation=extern_dynamic_ub"
             echo "mixed_ub_double_buffer=false"
+            echo "mixed_ub_output_path=simt_direct_gm"
+            echo "mixed_ub_mte3=false"
         else
             echo "kernel_library=${single_kernel_library}"
         fi
@@ -729,8 +731,10 @@ function try_install_extend()
             "lru_plan_backends=simt_gm,mixed_ub" \
             "lru_plan_default=simt_gm" \
             "mixed_ub_payload_bytes=90112" \
-            "mixed_ub_workspace_buffers=1" \
-            "mixed_ub_double_buffer=false"; do
+            "mixed_ub_allocation=extern_dynamic_ub" \
+            "mixed_ub_double_buffer=false" \
+            "mixed_ub_output_path=simt_direct_gm" \
+            "mixed_ub_mte3=false"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
                 print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
                 exit 1
