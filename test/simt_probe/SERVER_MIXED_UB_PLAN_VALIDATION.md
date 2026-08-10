@@ -4,6 +4,10 @@ All items in this document are `NEEDS_SERVER_CONFIRMATION`. The implementation
 was prepared without CANN/Bisheng or an Ascend device and must not be described
 as compiled, correct, or faster until the server records the results below.
 
+The current 88 KiB variant uses one contiguous `TBuf`, one `GetPhyAddr()` base,
+and fixed int32 element offsets. It replaces the seven-independent-`TBuf`
+experiment that raised 507035 when its VF touched a second buffer.
+
 ## 1. Start with the UB probes
 
 Use a fresh device process/context and load CANN 9.1.0:
@@ -28,7 +32,7 @@ MIXED_VF_UB_PROBE_PASS
 MIXED_VF_UB_88K_PROBE_PASS
 ```
 
-Stop if the 88 KiB probe fails to compile, reports an UB resource error, or
+Stop if the contiguous 88 KiB probe fails to compile, reports an UB resource error, or
 raises a device exception. Save the complete Bisheng/runtime log. Do not run
 the production mixed Plan in the same failed device context.
 

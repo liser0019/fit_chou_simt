@@ -110,6 +110,7 @@ esac
         echo "lru_plan_backends=simt_gm,mixed_ub"
         echo "lru_plan_default=simt_gm"
         echo "mixed_ub_payload_bytes=90112"
+        echo "mixed_ub_workspace_buffers=1"
         echo "mixed_ub_double_buffer=false"
     else
         echo "kernel_library=${single_kernel_library}"

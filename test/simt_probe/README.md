@@ -138,9 +138,11 @@ save the log, and restore the device/container before retrying.
 
 ## Production-shape 88 KiB capacity/copy probe
 
-The second probe allocates seven single `TBuf` instances. Threads in the one
-SIMT VF invocation share these UB buffers; the allocation is not replicated per
-thread. There is deliberately no `TQue` and no double buffering.
+The second probe allocates one contiguous 88 KiB `TBuf`. Threads in the one
+SIMT VF invocation share this workspace; it is not replicated per thread. The
+VF receives one `GetPhyAddr()` base and derives all seven logical regions with
+compile-time element offsets. There is deliberately no `TQue` and no double
+buffering.
 
 | Buffer | UB range | Payload |
 | --- | ---: | ---: |
@@ -161,6 +163,8 @@ temporary resources, and SIMT DCache sharing still apply. Consequently the
 ## Result status
 
 The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) was reported as
-passing 1000 cases on the target A5 server. The new 88 KiB capacity probe has
-not been compiled or run here; its build, UB allocation, and runtime status are
-`NEEDS_SERVER_CONFIRMATION`.
+passing 1000 cases on the target A5 server. A subsequent seven-`TBuf` 88 KiB
+experiment compiled, and succeeded when the VF touched only the first buffer,
+but raised 507035 when it also touched another independent `TBuf`. The current
+single-base contiguous-workspace variant has not been run; its runtime status
+is `NEEDS_SERVER_CONFIRMATION`.

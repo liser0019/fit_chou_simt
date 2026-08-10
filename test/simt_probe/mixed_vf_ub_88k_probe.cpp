@@ -18,8 +18,18 @@ constexpr uint32_t CAPACITY_ELEMENTS = 4096;
 constexpr uint32_t TOPK_BYTES = TOPK_ELEMENTS * sizeof(int32_t);
 constexpr uint32_t CAPACITY_BYTES = CAPACITY_ELEMENTS * sizeof(int32_t);
 constexpr uint32_t PROBE_UB_BYTES = 3 * TOPK_BYTES + 4 * CAPACITY_BYTES;
+constexpr uint32_t TOPK_OFFSET = 0;
+constexpr uint32_t SLOT_TO_TOKEN_OFFSET = TOPK_OFFSET + TOPK_ELEMENTS;
+constexpr uint32_t LRU_SLOTS_OFFSET = SLOT_TO_TOKEN_OFFSET + CAPACITY_ELEMENTS;
+constexpr uint32_t CURRENT_SLOTS_OFFSET = LRU_SLOTS_OFFSET + CAPACITY_ELEMENTS;
+constexpr uint32_t MISS_TOKENS_OFFSET = CURRENT_SLOTS_OFFSET + TOPK_ELEMENTS;
+constexpr uint32_t TOKEN_MARK_OFFSET = MISS_TOKENS_OFFSET + TOPK_ELEMENTS;
+constexpr uint32_t TOKEN_POS_OFFSET = TOKEN_MARK_OFFSET + CAPACITY_ELEMENTS;
+constexpr uint32_t WORKSPACE_ELEMENTS = TOKEN_POS_OFFSET + CAPACITY_ELEMENTS;
 
 static_assert(PROBE_UB_BYTES == 88U * 1024U, "unexpected production UB payload");
+static_assert(WORKSPACE_ELEMENTS * sizeof(int32_t) == PROBE_UB_BYTES,
+              "probe offsets do not cover the UB payload");
 
 template<AscendC::HardEvent event>
 __aicore__ inline void SyncHardEvent()
@@ -30,11 +40,15 @@ __aicore__ inline void SyncHardEvent()
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void TouchProductionBuffers(
-    __ubuf__ int32_t *topk, __ubuf__ int32_t *slotToToken,
-    __ubuf__ int32_t *lruSlots, __ubuf__ int32_t *currentSlots,
-    __ubuf__ int32_t *missTokens, __ubuf__ int32_t *tokenMark,
-    __ubuf__ int32_t *tokenPos)
+    __ubuf__ int32_t *workspace)
 {
+    __ubuf__ int32_t *topk = workspace + TOPK_OFFSET;
+    __ubuf__ int32_t *slotToToken = workspace + SLOT_TO_TOKEN_OFFSET;
+    __ubuf__ int32_t *lruSlots = workspace + LRU_SLOTS_OFFSET;
+    __ubuf__ int32_t *currentSlots = workspace + CURRENT_SLOTS_OFFSET;
+    __ubuf__ int32_t *missTokens = workspace + MISS_TOKENS_OFFSET;
+    __ubuf__ int32_t *tokenMark = workspace + TOKEN_MARK_OFFSET;
+    __ubuf__ int32_t *tokenPos = workspace + TOKEN_POS_OFFSET;
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
@@ -71,26 +85,21 @@ public:
         SetGlobalPair(tokenPosInput_, tokenPosOutput_, inputPtr, outputPtr,
                       3 * TOPK_ELEMENTS + 3 * CAPACITY_ELEMENTS, CAPACITY_ELEMENTS);
 
-        // Seven single buffers. There is intentionally no TQue or double
-        // buffering: the production payload itself is 88 KiB.
-        pipe_.InitBuffer(topkBuf_, TOPK_BYTES);
-        pipe_.InitBuffer(slotToTokenBuf_, CAPACITY_BYTES);
-        pipe_.InitBuffer(lruSlotsBuf_, CAPACITY_BYTES);
-        pipe_.InitBuffer(currentSlotsBuf_, TOPK_BYTES);
-        pipe_.InitBuffer(missTokensBuf_, TOPK_BYTES);
-        pipe_.InitBuffer(tokenMarkBuf_, CAPACITY_BYTES);
-        pipe_.InitBuffer(tokenPosBuf_, CAPACITY_BYTES);
+        // One contiguous buffer and one VF-visible base. There is no TQue or
+        // double buffering: the production payload itself is 88 KiB.
+        pipe_.InitBuffer(workspaceBuf_, PROBE_UB_BYTES);
     }
 
     __aicore__ inline void Process()
     {
-        auto topk = topkBuf_.Get<int32_t>();
-        auto slotToToken = slotToTokenBuf_.Get<int32_t>();
-        auto lruSlots = lruSlotsBuf_.Get<int32_t>();
-        auto currentSlots = currentSlotsBuf_.Get<int32_t>();
-        auto missTokens = missTokensBuf_.Get<int32_t>();
-        auto tokenMark = tokenMarkBuf_.Get<int32_t>();
-        auto tokenPos = tokenPosBuf_.Get<int32_t>();
+        auto workspace = workspaceBuf_.Get<int32_t>();
+        auto topk = workspace[TOPK_OFFSET];
+        auto slotToToken = workspace[SLOT_TO_TOKEN_OFFSET];
+        auto lruSlots = workspace[LRU_SLOTS_OFFSET];
+        auto currentSlots = workspace[CURRENT_SLOTS_OFFSET];
+        auto missTokens = workspace[MISS_TOKENS_OFFSET];
+        auto tokenMark = workspace[TOKEN_MARK_OFFSET];
+        auto tokenPos = workspace[TOKEN_POS_OFFSET];
 
         CopyIn(topk, topkInput_, TOPK_BYTES);
         CopyIn(slotToToken, slotToTokenInput_, CAPACITY_BYTES);
@@ -103,13 +112,7 @@ public:
         SyncHardEvent<AscendC::HardEvent::MTE2_V>();
         asc_vf_call<TouchProductionBuffers>(
             dim3(PROBE_SIMT_THREADS),
-            reinterpret_cast<__ubuf__ int32_t *>(topk.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(slotToToken.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(lruSlots.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(currentSlots.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(missTokens.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(tokenMark.GetPhyAddr()),
-            reinterpret_cast<__ubuf__ int32_t *>(tokenPos.GetPhyAddr()));
+            reinterpret_cast<__ubuf__ int32_t *>(workspace.GetPhyAddr()));
         SyncHardEvent<AscendC::HardEvent::V_MTE3>();
 
         CopyOut(topkOutput_, topk, TOPK_BYTES);
@@ -151,13 +154,7 @@ private:
     }
 
     AscendC::TPipe pipe_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> topkBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> slotToTokenBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> lruSlotsBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> currentSlotsBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> missTokensBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> tokenMarkBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> tokenPosBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> workspaceBuf_;
     AscendC::GlobalTensor<int32_t> topkInput_, topkOutput_;
     AscendC::GlobalTensor<int32_t> slotToTokenInput_, slotToTokenOutput_;
     AscendC::GlobalTensor<int32_t> lruSlotsInput_, lruSlotsOutput_;

@@ -396,8 +396,10 @@ def test_mixed_ub_plan_source_contract():
     assert "AscendC::DataSyncBarrier<" not in mixed
     assert "LRU_MIXED_UB_PAYLOAD_BYTES == 88U * 1024U" in mixed
     assert "TQue<" not in mixed
-    assert "InitBuffer(topkBuf_, LRU_MIXED_TOPK_BYTES)" in mixed
-    assert "InitBuffer(tokenPosBuf_, LRU_MIXED_CAPACITY_BYTES)" in mixed
+    assert "InitBuffer(workspaceBuf_, LRU_MIXED_UB_PAYLOAD_BYTES)" in mixed
+    assert mixed.count("pipe_->InitBuffer(") == 1
+    assert mixed.count("workspace.GetPhyAddr()") == 1
+    assert "workspace + CURRENT_SLOTS_OFFSET" in mixed
     for ordered_loop in (
         "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",
         "for (uint32_t order = 0; order < LRU_MIXED_CAPACITY; ++order)",
@@ -422,7 +424,9 @@ def test_mixed_ub_plan_source_contract():
     assert "HardEvent::MTE2_V" in probe
     assert "HardEvent::V_MTE3" in probe
     assert "TQue<" not in probe
-    assert probe.count("pipe_.InitBuffer(") == 7
+    assert probe.count("pipe_.InitBuffer(") == 1
+    assert probe.count("workspace.GetPhyAddr()") == 1
+    assert "workspace + CURRENT_SLOTS_OFFSET" in probe
 
 
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
@@ -464,6 +468,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "OffloadOpsLruCompactAfterMixedPlan" in install
     assert "MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN" in install
     assert 'echo "mixed_ub_payload_bytes=90112"' in install
+    assert 'echo "mixed_ub_workspace_buffers=1"' in install
     assert 'echo "mixed_ub_double_buffer=false"' in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install

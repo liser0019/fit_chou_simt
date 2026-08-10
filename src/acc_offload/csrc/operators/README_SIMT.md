@@ -74,8 +74,9 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 ```
 
 `mixed_ub` is initially gated to `topk=2048`, `capacity=4096`, and
-`max_token=4096`; other shapes log a fallback and use `simt_gm`. Its seven
-single UB buffers contain 88 KiB of payload and do not use double buffering.
+`max_token=4096`; other shapes log a fallback and use `simt_gm`. It uses one
+contiguous 88 KiB UB workspace, passes one base address to the VF, and does not
+use double buffering.
 Actual Bisheng resource acceptance, cross-library same-stream visibility, A5
 correctness, and performance are all `NEEDS_SERVER_CONFIRMATION`.
 

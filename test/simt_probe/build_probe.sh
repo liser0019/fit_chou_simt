@@ -59,7 +59,7 @@ bisheng -x asc "${device_source}" -fPIC -c -O2 \
 
 bisheng -shared -fPIC -O2 "${device_object}" -o "${device_library}"
 
-echo "[88 KiB Probe] compiling seven single UB buffers (no double buffering)"
+echo "[88 KiB Probe] compiling one contiguous UB workspace (no double buffering)"
 bisheng -x asc "${capacity_source}" -fPIC -c -O2 \
     --cce-aicore-arch="${mixed_aiv_arch}" \
     -I"${cann_arch_root}/asc/include" \
@@ -133,6 +133,7 @@ printf '%s\n' \
     "device_library=${device_library}" \
     "runner=${runner}" \
     "capacity_probe_payload_bytes=90112" \
+    "capacity_probe_workspace_buffers=1" \
     "capacity_probe_double_buffer=false" \
     "capacity_probe_library=${capacity_library}" \
     "capacity_probe_runner=${capacity_runner}" \
