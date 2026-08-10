@@ -104,8 +104,7 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
     // copy_ubuf_to_gm intrinsic, it is declared for the vector target used by
     // this mixed translation unit.
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::V_MTE3>();
-    asc_copy_ub2gm_align(outputPtr, workspace, MemFabricProbe::PROBE_UB_BYTES);
-    asc_sync();
+    asc_copy_ub2gm_align_sync(outputPtr, workspace, MemFabricProbe::PROBE_UB_BYTES);
 }
 
 extern "C" void LaunchMixedVfUb88kProbe(
