@@ -377,6 +377,54 @@ def test_production_simt_source_contract():
     assert "for (int64_t order = 0; order < capacity; ++order)" in production
 
 
+def test_mixed_ub_plan_source_contract():
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    mixed = (operators / "acc_offload_lru_compact_mixed_ub.cpp").read_text(
+        encoding="utf-8"
+    )
+    host = (repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp").read_text(
+        encoding="utf-8"
+    )
+    simt = (operators / "acc_offload_lru_compact_simt.cpp").read_text(encoding="utf-8")
+
+    assert 'extern "C" __global__ __vector__ void OffloadLruCompactPlanMixedUbKernel' in mixed
+    assert "__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS)" in mixed
+    assert "if (blockIdx.x != 0 || threadIdx.x != 0)" in mixed
+    assert "HardEvent::MTE2_V" in mixed
+    assert "HardEvent::V_MTE3" in mixed
+    assert "AscendC::DataSyncBarrier<" not in mixed
+    assert "LRU_MIXED_UB_PAYLOAD_BYTES == 88U * 1024U" in mixed
+    assert "TQue<" not in mixed
+    assert "InitBuffer(topkBuf_, LRU_MIXED_TOPK_BYTES)" in mixed
+    assert "InitBuffer(tokenPosBuf_, LRU_MIXED_CAPACITY_BYTES)" in mixed
+    for ordered_loop in (
+        "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",
+        "for (uint32_t order = 0; order < LRU_MIXED_CAPACITY; ++order)",
+    ):
+        assert ordered_loop in mixed
+
+    assert "MF_LRU_COMPACT_PLAN_IMPL" in host
+    assert 'std::strcmp(value, "mixed_ub")' in host
+    assert "IsMixedUbProductionShape" in host
+    assert "OffloadOpsLruCompactBeforeMixedPlan" in host
+    assert "OffloadOpsLruCompactPlanMixedUb" in host
+    assert "OffloadOpsLruCompactAfterMixedPlan" in host
+    assert "NEEDS_SERVER_CONFIRMATION" in host
+    assert "OffloadOpsLruCompactBeforeMixedPlan" in simt
+    assert "OffloadOpsLruCompactAfterMixedPlan" in simt
+
+    probe = (repo / "test/simt_probe/mixed_vf_ub_88k_probe.cpp").read_text(
+        encoding="utf-8"
+    )
+    assert "PROBE_UB_BYTES == 88U * 1024U" in probe
+    assert 'extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel' in probe
+    assert "HardEvent::MTE2_V" in probe
+    assert "HardEvent::V_MTE3" in probe
+    assert "TQue<" not in probe
+    assert probe.count("pipe_.InitBuffer(") == 7
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -410,6 +458,13 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "build_acc_offload_device_library" in install
     assert 'aiv_kernel_library="libmf_hybm_accoffload_kernel_aiv.so"' in install
     assert 'simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"' in install
+    assert 'mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"' in install
+    assert "OffloadOpsLruCompactPlanMixedUb" in install
+    assert "OffloadOpsLruCompactBeforeMixedPlan" in install
+    assert "OffloadOpsLruCompactAfterMixedPlan" in install
+    assert "MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN" in install
+    assert 'echo "mixed_ub_payload_bytes=90112"' in install
+    assert 'echo "mixed_ub_double_buffer=false"' in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
     assert "reject_device_symbol" in install
@@ -466,4 +521,5 @@ if __name__ == "__main__":
     test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
     test_production_shape_oracle_is_linear_and_deterministic()
     test_production_simt_source_contract()
+    test_mixed_ub_plan_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

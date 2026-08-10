@@ -14,6 +14,11 @@ runner_source="${script_dir}/mixed_vf_ub_probe_runner.cpp"
 device_object="${output_dir}/mixed_vf_ub_probe.o"
 device_library="${output_dir}/libmixed_vf_ub_probe.so"
 runner="${output_dir}/mixed_vf_ub_probe_runner"
+capacity_source="${script_dir}/mixed_vf_ub_88k_probe.cpp"
+capacity_runner_source="${script_dir}/mixed_vf_ub_88k_probe_runner.cpp"
+capacity_object="${output_dir}/mixed_vf_ub_88k_probe.o"
+capacity_library="${output_dir}/libmixed_vf_ub_88k_probe.so"
+capacity_runner="${output_dir}/mixed_vf_ub_88k_probe_runner"
 
 if ! command -v bisheng >/dev/null 2>&1; then
     echo "ERROR: bisheng not found; source the CANN environment first." >&2
@@ -38,14 +43,14 @@ fi
 
 mkdir -p "${output_dir}"
 
-echo "[Probe A] compiling one mixed AscendC translation unit"
-echo "  outer launch: __global__ __aicore__ / KERNEL_TYPE_AIV_ONLY"
+echo "[Probe C] compiling the server-validated mixed AscendC translation unit"
+echo "  outer launch: __global__ __vector__"
 echo "  inner VF:     __simt_vf__ __aicore__ LAUNCH_BOUND(128)"
 echo "  architecture: --cce-aicore-arch=${mixed_aiv_arch}"
 
 # Deliberately do not use --npu-arch=dav-3510 --enable-simt here. Those flags
-# select the pure-SIMT global-launch path. The CANN arch35 mixed examples use an
-# AIV outer kernel and asc_vf_call in the same translation unit; dav-c310 maps
+# select the pure-SIMT global-launch path. The CANN arch35 mixed examples use a
+# vector outer kernel and asc_vf_call in the same translation unit; dav-c310 maps
 # to __NPU_ARCH__ == 3510 in the AIV/vector compiler context.
 bisheng -x asc "${device_source}" -fPIC -c -O2 \
     --cce-aicore-arch="${mixed_aiv_arch}" \
@@ -53,6 +58,13 @@ bisheng -x asc "${device_source}" -fPIC -c -O2 \
     -o "${device_object}"
 
 bisheng -shared -fPIC -O2 "${device_object}" -o "${device_library}"
+
+echo "[88 KiB Probe] compiling seven single UB buffers (no double buffering)"
+bisheng -x asc "${capacity_source}" -fPIC -c -O2 \
+    --cce-aicore-arch="${mixed_aiv_arch}" \
+    -I"${cann_arch_root}/asc/include" \
+    -o "${capacity_object}"
+bisheng -shared -fPIC -O2 "${capacity_object}" -o "${capacity_library}"
 
 g++ -std=c++17 -O2 "${runner_source}" \
     -I"${cann_arch_root}/include" \
@@ -62,9 +74,26 @@ g++ -std=c++17 -O2 "${runner_source}" \
     -Wl,-rpath,"${cann_arch_root}/lib64" \
     -o "${runner}"
 
-if ! nm -D --defined-only "${device_library}" | awk 'NF {print $NF}' | \
-    grep -Fxq -- LaunchMixedVfUbProbe; then
+g++ -std=c++17 -O2 "${capacity_runner_source}" \
+    -I"${cann_arch_root}/include" \
+    -L"${output_dir}" -lmixed_vf_ub_88k_probe \
+    -L"${cann_arch_root}/lib64" -lascendcl \
+    -Wl,-rpath,'$ORIGIN' \
+    -Wl,-rpath,"${cann_arch_root}/lib64" \
+    -o "${capacity_runner}"
+
+if ! nm -D --defined-only "${device_library}" | awk '
+    NF > 0 && $NF == "LaunchMixedVfUbProbe" { found = 1 }
+    END { exit(found ? 0 : 1) }
+'; then
     echo "ERROR: LaunchMixedVfUbProbe is not exported by ${device_library}" >&2
+    exit 1
+fi
+if ! nm -D --defined-only "${capacity_library}" | awk '
+    NF > 0 && $NF == "LaunchMixedVfUb88kProbe" { found = 1 }
+    END { exit(found ? 0 : 1) }
+'; then
+    echo "ERROR: LaunchMixedVfUb88kProbe is not exported by ${capacity_library}" >&2
     exit 1
 fi
 
@@ -81,14 +110,21 @@ readelf -d "${device_library}"
 
 echo "[Probe A] runner dependencies"
 ldd "${runner}"
-if ldd "${runner}" | grep -q 'not found'; then
+if ldd "${runner}" | grep 'not found' >/dev/null; then
     echo "ERROR: runner has unresolved shared-library dependencies." >&2
+    exit 1
+fi
+echo "[88 KiB Probe] exported launch symbol and runner dependencies"
+nm -D --defined-only "${capacity_library}" | awk '$NF == "LaunchMixedVfUb88kProbe"'
+ldd "${capacity_runner}"
+if ldd "${capacity_runner}" | grep 'not found' >/dev/null; then
+    echo "ERROR: 88 KiB runner has unresolved shared-library dependencies." >&2
     exit 1
 fi
 
 printf '%s\n' \
     "probe=mixed_vf_ub" \
-    "outer_launch=aiv" \
+    "outer_launch=vector" \
     "inner_execution=asc_vf_call" \
     "mixed_aiv_arch=${mixed_aiv_arch}" \
     "simt_threads=128" \
@@ -96,6 +132,10 @@ printf '%s\n' \
     "pure_simt_flags_used=false" \
     "device_library=${device_library}" \
     "runner=${runner}" \
+    "capacity_probe_payload_bytes=90112" \
+    "capacity_probe_double_buffer=false" \
+    "capacity_probe_library=${capacity_library}" \
+    "capacity_probe_runner=${capacity_runner}" \
     > "${output_dir}/probe_build.info"
 
-echo "MIXED_VF_UB_PROBE_BUILD_PASS"
+echo "MIXED_VF_UB_PROBES_BUILD_PASS"

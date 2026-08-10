@@ -82,7 +82,8 @@ case "${selected_kernel_impl}" in
     simt_lru)
         kernel_libraries=("${aiv_kernel_library}" "${simt_kernel_library}")
         build_device_library "${aiv_kernel_library}" aiv \
-            acc_offload_sparse_copy.cpp
+            acc_offload_sparse_copy.cpp \
+            acc_offload_lru_compact_mixed_ub.cpp
         build_device_library "${simt_kernel_library}" simt \
             acc_offload_lru_compact_simt.cpp \
             acc_offload_lru_resident_addrs_simt.cpp
@@ -106,6 +107,10 @@ esac
     if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
         echo "kernel_library_aiv=${aiv_kernel_library}"
         echo "kernel_library_simt=${simt_kernel_library}"
+        echo "lru_plan_backends=simt_gm,mixed_ub"
+        echo "lru_plan_default=simt_gm"
+        echo "mixed_ub_payload_bytes=90112"
+        echo "mixed_ub_double_buffer=false"
     else
         echo "kernel_library=${single_kernel_library}"
     fi
@@ -115,15 +120,24 @@ if ! command -v nm >/dev/null 2>&1; then
     echo "ERROR: nm not found; cannot verify device symbols." >&2
     exit 1
 fi
+has_exact_symbol() {
+    local library=$1
+    local expected=$2
+    nm -D --defined-only "${library}" | awk -v expected="${expected}" '
+        NF > 0 && $NF == expected { found = 1 }
+        END { exit(found ? 0 : 1) }
+    '
+}
 if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
-    aiv_symbols=$(nm -D "${output_dir}/${aiv_kernel_library}")
-    simt_symbols=$(nm -D "${output_dir}/${simt_kernel_library}")
-    [[ "${aiv_symbols}" == *OffloadOpsSparseCopy* ]]
-    [[ "${aiv_symbols}" != *OffloadOpsLruCompact* ]]
-    [[ "${aiv_symbols}" != *OffloadOpsComputeLruResidentAddrs* ]]
-    [[ "${simt_symbols}" == *OffloadOpsLruCompact* ]]
-    [[ "${simt_symbols}" == *OffloadOpsComputeLruResidentAddrs* ]]
-    [[ "${simt_symbols}" != *OffloadOpsSparseCopy* ]]
+    has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsSparseCopy
+    has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUb
+    ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompact
+    ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs
+    has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsLruCompact
+    has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsLruCompactBeforeMixedPlan
+    has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsLruCompactAfterMixedPlan
+    has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsComputeLruResidentAddrs
+    ! has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsSparseCopy
 else
     exported_symbols=$(nm -D "${output_dir}/${single_kernel_library}")
     for symbol in OffloadOpsSparseCopy OffloadOpsLruCompact \

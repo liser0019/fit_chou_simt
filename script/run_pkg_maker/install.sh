@@ -466,6 +466,7 @@ function try_install_extend()
             ;;
         simt_lru)
             sparse_copy_source="acc_offload_sparse_copy.cpp"
+            mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"
             lru_compact_source="acc_offload_lru_compact_simt.cpp"
             resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
             sparse_copy_impl="aiv_datacopypad"
@@ -507,8 +508,8 @@ function try_install_extend()
             kernel_libraries="${aiv_kernel_library} ${simt_kernel_library}"
             host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel_aiv -lmf_hybm_accoffload_kernel_simt"
             if ! build_acc_offload_device_library "${aiv_kernel_library}" aiv \
-                "${sparse_copy_source}"; then
-                print "ERROR" "build simt_lru AIV SparseCopy device library failed."
+                "${sparse_copy_source}" "${mixed_plan_source}"; then
+                print "ERROR" "build simt_lru AIV SparseCopy/mixed-UB device library failed."
                 exit 1
             fi
             if ! build_acc_offload_device_library "${simt_kernel_library}" simt \
@@ -536,9 +537,12 @@ function try_install_extend()
     fi
     if [ "${selected_kernel_impl}" == "simt_lru" ]; then
         if ! require_device_symbol "${aiv_kernel_library}" OffloadOpsSparseCopy ||
+            ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUb ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompact ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
             ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompact ||
+            ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompactBeforeMixedPlan ||
+            ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompactAfterMixedPlan ||
             ! require_device_symbol "${simt_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
             ! reject_device_symbol "${simt_kernel_library}" OffloadOpsSparseCopy; then
             print "ERROR" "simt_lru device symbols are not isolated in the expected libraries."
@@ -583,11 +587,16 @@ function try_install_extend()
         abi_flag="-D_GLIBCXX_USE_CXX11_ABI=1"
     fi
 
+    host_mixed_plan_flag=""
+    if [ "${selected_kernel_impl}" == "simt_lru" ]; then
+        host_mixed_plan_flag="-DMF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN=1"
+    fi
+
     g++ -c -fPIC -std=c++17 -O3 -fstack-protector-strong \
         -Wno-unused-parameter -Wno-unused-function -Wunused-value -Wcast-align \
         -Wcast-qual -Wwrite-strings -Wsign-compare -Wextra \
         -fvisibility-inlines-hidden -ftrapv \
-        ${abi_flag} \
+        ${abi_flag} ${host_mixed_plan_flag} \
         -isystem ${ascend_home}/include \
         -isystem ${ascend_home}/include/experiment/runtime/runtime/ \
         -isystem ${torch_dir}/include \
@@ -675,6 +684,10 @@ function try_install_extend()
         if [ "${selected_kernel_impl}" == "simt_lru" ]; then
             echo "kernel_library_aiv=${aiv_kernel_library}"
             echo "kernel_library_simt=${simt_kernel_library}"
+            echo "lru_plan_backends=simt_gm,mixed_ub"
+            echo "lru_plan_default=simt_gm"
+            echo "mixed_ub_payload_bytes=90112"
+            echo "mixed_ub_double_buffer=false"
         else
             echo "kernel_library=${single_kernel_library}"
         fi
@@ -711,7 +724,11 @@ function try_install_extend()
     if [ "${selected_kernel_impl}" == "simt_lru" ]; then
         for expected_manifest_line in \
             "kernel_library_aiv=${aiv_kernel_library}" \
-            "kernel_library_simt=${simt_kernel_library}"; do
+            "kernel_library_simt=${simt_kernel_library}" \
+            "lru_plan_backends=simt_gm,mixed_ub" \
+            "lru_plan_default=simt_gm" \
+            "mixed_ub_payload_bytes=90112" \
+            "mixed_ub_double_buffer=false"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
                 print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
                 exit 1

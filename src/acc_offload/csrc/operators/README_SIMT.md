@@ -52,15 +52,32 @@ kernel_library_aiv=libmf_hybm_accoffload_kernel_aiv.so
 kernel_library_simt=libmf_hybm_accoffload_kernel_simt.so
 ```
 
-`simt_lru` deliberately uses two device libraries. The AIV library contains
-only SparseCopy and is compiled for `dav-c310`; the SIMT library contains only
-Compact and Resident Addrs and is compiled for `dav-3510 --enable-simt`.
+`simt_lru` deliberately uses two device libraries. The dav-c310 library contains
+SparseCopy plus the experimental mixed-vector UB Plan; the pure-SIMT library
+contains phased Compact and Resident Addrs and is compiled for
+`dav-3510 --enable-simt`.
 The Host launch library retains both as `DT_NEEDED` dependencies with
 `--no-as-needed` and loads them from `$ORIGIN`. AIV and SIMT objects are never
 passed to the same device-library link operation.
 
 An explicit mode fails the install instead of silently omitting the operator
 library when Bisheng compilation fails.
+
+The Plan backend is selected internally without changing the public ABI:
+
+```bash
+# Stable default: existing scalar-GM pure-SIMT Plan.
+export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
+
+# Experimental production-shape mixed-vector UB Plan.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
+```
+
+`mixed_ub` is initially gated to `topk=2048`, `capacity=4096`, and
+`max_token=4096`; other shapes log a fallback and use `simt_gm`. Its seven
+single UB buffers contain 88 KiB of payload and do not use double buffering.
+Actual Bisheng resource acceptance, cross-library same-stream visibility, A5
+correctness, and performance are all `NEEDS_SERVER_CONFIRMATION`.
 
 For A5 run-package installation, set the architecture explicitly even if the
 container provides `lspci`:

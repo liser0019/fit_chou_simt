@@ -1,4 +1,4 @@
-# Ascend950 SIMD+SIMT UB Probe A
+# Ascend950 SIMD+SIMT UB Probes
 
 This directory is an isolated compiler/runtime probe. It does not change the
 production LRU, resident-address, SparseCopy, public ABI, vLLM integration, or
@@ -6,7 +6,7 @@ the dual-device-library build.
 
 ## What it proves
 
-The probe exercises one mixed translation unit:
+The small Probe C exercises one mixed translation unit:
 
 ```text
 GM input
@@ -31,7 +31,7 @@ than CUDA conventions:
 __simt_vf__ __aicore__ LAUNCH_BOUND(128) inline void SimtFunction(
     __ubuf__ int32_t *data, uint32_t count);
 
-extern "C" __global__ __aicore__ void OuterKernel(...);
+extern "C" __global__ __vector__ void OuterKernel(...);
 ```
 
 The closest installed/official references are:
@@ -52,7 +52,7 @@ tree.
 
 ## Compilation model
 
-This is not a pure-SIMT global kernel. The outer launch remains an AIV kernel,
+This is not a pure-SIMT global kernel. The outer launch is a vector kernel,
 and the SIMT vector function is invoked from inside it. Therefore the default
 device compilation is:
 
@@ -72,7 +72,7 @@ through `SPLIT_CORE_VEC`; the mixed CANN production operators likewise use an
 AIV outer kernel. This compiler choice still requires confirmation with the
 exact Bisheng 15.0.5 installation on the A5 server.
 
-The probe uses `TPipe::InitBuffer` for a fixed 1024-byte UB allocation. It does
+Probe C uses `TPipe::InitBuffer` for a fixed 1024-byte UB allocation. It does
 not request Host-supplied dynamic UB. Consequently its launch is
 `<<<1, nullptr, stream>>>`, matching existing AIV operators in this project;
 the second argument is not being used as a pure-SIMT dynamic-UB size.
@@ -106,7 +106,7 @@ The script performs, in order:
 Expected terminal marker:
 
 ```text
-MIXED_VF_UB_PROBE_BUILD_PASS
+MIXED_VF_UB_PROBES_BUILD_PASS
 ```
 
 Do not proceed to runtime if compilation, linking, or dependency checks fail.
@@ -126,6 +126,7 @@ Expected terminal marker:
 
 ```text
 MIXED_VF_UB_PROBE_PASS device=0 repetitions=100 cases_per_repetition=10
+MIXED_VF_UB_88K_PROBE_PASS device=0 repetitions=100 payload_bytes=90112
 ```
 
 The tested counts are `1, 7, 8, 31, 32, 33, 127, 128, 255, 256` int32
@@ -135,9 +136,31 @@ to the CPU and checked.
 If a device exception such as 507034/507035 occurs, stop subsequent NPU tests,
 save the log, and restore the device/container before retrying.
 
+## Production-shape 88 KiB capacity/copy probe
+
+The second probe allocates seven single `TBuf` instances. Threads in the one
+SIMT VF invocation share these UB buffers; the allocation is not replicated per
+thread. There is deliberately no `TQue` and no double buffering.
+
+| Buffer | UB range | Payload |
+| --- | ---: | ---: |
+| `topk_indices` | 0-8 KiB | 8 KiB |
+| `slot_to_token` | 8-24 KiB | 16 KiB |
+| `lru_slots` | 24-40 KiB | 16 KiB |
+| `current_slots` | 40-48 KiB | 8 KiB |
+| `miss_tokens` | 48-56 KiB | 8 KiB |
+| `token_mark` | 56-72 KiB | 16 KiB |
+| `token_pos` | 72-88 KiB | 16 KiB |
+
+The hardware UB total being 256 KiB does not prove that all 256 KiB is
+available to user LocalTensor payloads. Compiler bookkeeping, alignment,
+temporary resources, and SIMT DCache sharing still apply. Consequently the
+88 KiB probe's Bisheng resource allocation and runtime result are
+`NEEDS_SERVER_CONFIRMATION`.
+
 ## Result status
 
-Source and scripts can be reviewed without CANN. Actual Bisheng compile, link,
-and A5 runtime results must be recorded on the server. Until those commands
-produce the PASS markers, the mixed-programming path remains unverified for
-the target installation.
+The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) was reported as
+passing 1000 cases on the target A5 server. The new 88 KiB capacity probe has
+not been compiled or run here; its build, UB allocation, and runtime status are
+`NEEDS_SERVER_CONFIRMATION`.

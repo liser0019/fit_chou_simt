@@ -562,6 +562,49 @@ void LaunchProductionPhasedLru(
 }
 } // namespace
 
+// Internal phase launchers used only by the Host library when the experimental
+// dav-c310 mixed-UB Plan is selected. Public AccOffload ABI remains unchanged.
+extern "C" void OffloadOpsLruCompactBeforeMixedPlan(
+    uint64_t req_ids, uint64_t last_req_ids, uint64_t stable_prefix_lens,
+    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots,
+    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots,
+    int64_t row, int64_t topk, int64_t capacity, int64_t max_token,
+    void *stream)
+{
+    OffloadLruCompactResetPhasedSimtOps<<<1, 1, 0, stream>>>(
+        reinterpret_cast<int64_t *>(req_ids), reinterpret_cast<int64_t *>(last_req_ids),
+        reinterpret_cast<int32_t *>(slot_to_token), reinterpret_cast<int32_t *>(lru_slots),
+        row, capacity);
+    OffloadLruCompactPreparePhasedSimtOps<<<1, LRU_COMPACT_MAX_THREADS_PER_BLOCK, 0, stream>>>(
+        reinterpret_cast<int32_t *>(stable_prefix_lens),
+        reinterpret_cast<int32_t *>(slot_to_token), reinterpret_cast<int32_t *>(current_slots),
+        reinterpret_cast<int32_t *>(miss_count), reinterpret_cast<int32_t *>(miss_tokens),
+        reinterpret_cast<int32_t *>(miss_slots), row, topk, capacity, max_token);
+}
+
+extern "C" void OffloadOpsLruCompactAfterMixedPlan(
+    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots,
+    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots,
+    uint64_t token_mark_workspace, uint64_t token_pos_workspace,
+    int64_t row, int64_t topk, int64_t capacity, int64_t max_token,
+    void *stream)
+{
+    int64_t workspaceIndex = row % LRU_COMPACT_WORKSPACE_THREADS;
+    auto *markRow = reinterpret_cast<int32_t *>(token_mark_workspace) +
+                    workspaceIndex * max_token;
+    auto *posRow = reinterpret_cast<int32_t *>(token_pos_workspace) +
+                   workspaceIndex * max_token;
+
+    OffloadLruCompactAssignPhasedSimtOps<<<1, LRU_COMPACT_MAX_THREADS_PER_BLOCK, 0, stream>>>(
+        reinterpret_cast<int32_t *>(slot_to_token), reinterpret_cast<int32_t *>(current_slots),
+        reinterpret_cast<int32_t *>(miss_count), reinterpret_cast<int32_t *>(miss_tokens),
+        reinterpret_cast<int32_t *>(miss_slots), markRow, posRow, row, topk, capacity);
+    OffloadLruCompactRebuildPhasedSimtOps<<<1, LRU_COMPACT_MAX_THREADS_PER_BLOCK, 0, stream>>>(
+        reinterpret_cast<int32_t *>(lru_slots), reinterpret_cast<int32_t *>(miss_count),
+        reinterpret_cast<int32_t *>(miss_slots), markRow, posRow,
+        row, topk, capacity, max_token);
+}
+
 extern "C" void OffloadOpsLruCompactLegacy(
     uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
     uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,

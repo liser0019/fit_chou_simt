@@ -23,9 +23,18 @@ constexpr uint32_t PROBE_UB_BYTES = PROBE_MAX_ELEMENTS * sizeof(int32_t);
 __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void MixedVfAddOne(
     __ubuf__ int32_t *data, uint32_t count)
 {
-    for (uint32_t index = threadIdx.x; index < count; index += blockDim.x) {
+    for (uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+         index < count; index += gridDim.x * blockDim.x) {
         data[index] += 1;
     }
+}
+
+template<AscendC::HardEvent event>
+__aicore__ inline void SyncHardEvent()
+{
+    auto eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
+    AscendC::SetFlag<event>(eventId);
+    AscendC::WaitFlag<event>(eventId);
 }
 
 class MixedVfUbProbe {
@@ -47,18 +56,16 @@ public:
 
         AscendC::DataCopyPad(data, inputGm_, copyParams, padParams);
 
-        // CANN arch35 mixed operators use a UB DSB before handing LocalTensor
-        // storage to the SIMT VF. Keep the same ordering here.
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::UB>();
+        // A DataSyncBarrier<UB> alone produced stale reads on the target A5.
+        // The MTE2_V event is the server-validated producer/consumer edge.
+        SyncHardEvent<AscendC::HardEvent::MTE2_V>();
         asc_vf_call<MixedVfAddOne>(
             dim3(PROBE_SIMT_THREADS),
             reinterpret_cast<__ubuf__ int32_t *>(data.GetPhyAddr()),
             count_);
 
-        // The following MTE3 copy consumes data written by the VF. This second
-        // UB DSB is intentional: the probe must test visibility before GM
-        // write-back rather than relying on an unrelated later operation.
-        AscendC::DataSyncBarrier<AscendC::MemDsbT::UB>();
+        // Likewise, explicitly order VF writes before the MTE3 consumer.
+        SyncHardEvent<AscendC::HardEvent::V_MTE3>();
         AscendC::DataCopyPad(outputGm_, data, copyParams);
         AscendC::PipeBarrier<PIPE_ALL>();
     }
@@ -73,11 +80,9 @@ private:
 
 } // namespace MemFabricProbe
 
-extern "C" __global__ __aicore__ void MixedVfUbProbeKernel(
+extern "C" __global__ __vector__ void MixedVfUbProbeKernel(
     GM_ADDR input, GM_ADDR output, uint32_t count)
 {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-
     MemFabricProbe::MixedVfUbProbe probe;
     probe.Init(input, output, count);
     probe.Process();
