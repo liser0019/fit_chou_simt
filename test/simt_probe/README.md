@@ -152,8 +152,9 @@ There is exactly one dynamic-UB allocation method, one UB base passed to the
 VF, and no `TBuf`, `TQue`, `LocalMemAllocator`, or double buffering. Because
 the 88 KiB GM and UB payloads are contiguous and 32-byte aligned, the probe
 uses one raw MTE2 `copy_gm_to_ubuf`; padding is unnecessary. After `MTE2_V`,
-the VF reads `topk` and `slot_to_token` from offsets 0 and 8 KiB, adds one, and
-writes the two validation regions directly to a GM output pointer.
+the VF reads all seven production regions from offset 0 through the end of the
+88 KiB workspace, adds one, and writes the complete validation payload directly
+to a GM output pointer.
 
 The probe deliberately contains no `copy_ubuf_to_gm`. The first explicit
 dynamic-UB version failed device compilation because that intrinsic did not
@@ -191,3 +192,10 @@ it never tested dynamic UB at runtime. This revision bypasses that MTE3
 intrinsic and tests the more fundamental contract through direct SIMT GM
 stores. Its compile and runtime status are `NEEDS_SERVER_CONFIRMATION`; the
 production mixed Plan remains unchanged.
+
+The immediately preceding explicit-dynamic-UB revision was subsequently
+reported as passing both 1 and 100 repetitions while reading the first two
+regions (offsets 0 and 8 KiB) and writing results directly to GM. The current
+revision is the final UB-addressing probe: it extends that already passing path
+to all seven regions and the complete 0-88 KiB range. If it passes 1/100
+repetitions, no further UB offset or pointer bisection is planned.

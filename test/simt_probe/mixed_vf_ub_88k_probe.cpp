@@ -42,7 +42,7 @@ __aicore__ inline void SyncHardEvent()
     AscendC::WaitFlag<event>(eventId);
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void ReadTopkAndSlotToToken(
+__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void ReadAllProductionRegions(
     __ubuf__ int32_t *workspace, __gm__ int32_t *output)
 {
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
@@ -53,6 +53,21 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void ReadTopkAndS
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
         output[SLOT_TO_TOKEN_OFFSET + pos] =
             workspace[SLOT_TO_TOKEN_OFFSET + pos] + 1;
+    }
+    for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
+        output[LRU_SLOTS_OFFSET + pos] = workspace[LRU_SLOTS_OFFSET + pos] + 1;
+    }
+    for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
+        output[CURRENT_SLOTS_OFFSET + pos] = workspace[CURRENT_SLOTS_OFFSET + pos] + 1;
+    }
+    for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
+        output[MISS_TOKENS_OFFSET + pos] = workspace[MISS_TOKENS_OFFSET + pos] + 1;
+    }
+    for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
+        output[TOKEN_MARK_OFFSET + pos] = workspace[TOKEN_MARK_OFFSET + pos] + 1;
+    }
+    for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
+        output[TOKEN_POS_OFFSET + pos] = workspace[TOKEN_POS_OFFSET + pos] + 1;
     }
 }
 
@@ -80,7 +95,7 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
                     MemFabricProbe::PROBE_UB_BLOCKS, 0, 0);
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::MTE2_V>();
 
-    asc_vf_call<MemFabricProbe::ReadTopkAndSlotToToken>(
+    asc_vf_call<MemFabricProbe::ReadAllProductionRegions>(
         dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace, outputPtr);
 
     // Keep the server-validated VF completion handshake, but deliberately do

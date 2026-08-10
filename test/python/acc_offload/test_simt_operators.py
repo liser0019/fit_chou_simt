@@ -429,11 +429,19 @@ def test_mixed_ub_plan_source_contract():
     assert "extern __ubuf__ int32_t workspace[]" in probe
     assert "copy_gm_to_ubuf(workspace" in probe
     assert "copy_ubuf_to_gm(" not in probe
-    assert "inline void ReadTopkAndSlotToToken(" in probe
+    assert "inline void ReadAllProductionRegions(" in probe
     assert "__ubuf__ int32_t *workspace" in probe
     assert "__gm__ int32_t *output" in probe
     assert "output[TOPK_OFFSET + pos] = workspace[TOPK_OFFSET + pos] + 1" in probe
-    assert "workspace[SLOT_TO_TOKEN_OFFSET + pos] + 1" in probe
+    for region in (
+        "SLOT_TO_TOKEN",
+        "LRU_SLOTS",
+        "CURRENT_SLOTS",
+        "MISS_TOKENS",
+        "TOKEN_MARK",
+        "TOKEN_POS",
+    ):
+        assert f"workspace[{region}_OFFSET + pos] + 1" in probe
     assert "<<<1, MemFabricProbe::PROBE_UB_BYTES, stream>>>" in probe
     assert "reinterpret_cast<GM_ADDR>(input)" not in probe
     assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe

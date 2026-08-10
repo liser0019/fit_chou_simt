@@ -17,7 +17,7 @@ extern "C" void LaunchMixedVfUb88kProbe(
 namespace {
 constexpr size_t INPUT_ELEMENTS = 22528;
 constexpr size_t INPUT_BYTES = INPUT_ELEMENTS * sizeof(int32_t);
-constexpr size_t OUTPUT_ELEMENTS = 2048 + 4096;
+constexpr size_t OUTPUT_ELEMENTS = INPUT_ELEMENTS;
 constexpr size_t OUTPUT_BYTES = OUTPUT_ELEMENTS * sizeof(int32_t);
 
 bool CheckAcl(aclError result, const char *operation)
@@ -94,7 +94,7 @@ int main(int argc, char **argv)
                   << " repetitions=" << repetitions
                   << " dynamic_ub_bytes=" << INPUT_BYTES
                   << " validated_output_bytes=" << OUTPUT_BYTES
-                  << " read_regions=topk,slot_to_token"
+                  << " read_regions=all_seven_production_regions"
                   << " output_path=simt_gm_store"
                   << " allocation=extern_dynamic_ub" << std::endl;
         exitCode = EXIT_SUCCESS;

@@ -137,7 +137,7 @@ printf '%s\n' \
     "capacity_probe_launch_dyn_ub_bytes=90112" \
     "capacity_probe_workspace_buffers=0" \
     "capacity_probe_vf_addresses=one_dynamic_ub_base" \
-    "capacity_probe_read_regions=topk,slot_to_token" \
+    "capacity_probe_read_regions=all_seven_production_regions" \
     "capacity_probe_output_path=simt_gm_store" \
     "capacity_probe_mte3_copy=false" \
     "capacity_probe_double_buffer=false" \

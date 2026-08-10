@@ -8,8 +8,8 @@ The current 88 KiB probe uses the documented mixed-kernel dynamic-UB contract:
 one `extern __ubuf__` workspace and a launch-time `dyn_ub_size` of 90112 bytes.
 It deliberately does not use `TPipe::InitBuffer` or `LocalMemAllocator`, because
 those dynamic-memory allocation approaches share a base and must not be mixed.
-The VF receives one UB base, reads `topk` and `slot_to_token` at offsets 0 and
-8 KiB, and writes the incremented values directly to GM.
+The VF receives one UB base, reads all seven production regions across the
+complete 0-88 KiB range, and writes the incremented values directly to GM.
 This replaces the earlier pointer/offset bisections, which had not first
 declared the 88 KiB launch-time dynamic-UB allocation.
 
@@ -18,6 +18,12 @@ The previous revision did not reach runtime: Bisheng rejected
 whether the dynamic-UB allocation works. The current probe therefore contains
 no UB-to-GM MTE3 copy. It validates only MTE2 input, dynamic-UB access, and
 direct SIMT GM output.
+
+The next revision then validated explicit dynamic UB at offsets 0 and 8 KiB
+for both 1 and 100 repetitions on A5. This final address probe keeps that exact
+path and extends only the read/validation range to all seven regions. Do not
+resume 8 KiB/40 KiB, multiple-pointer, or `TPipe`-workspace bisections after a
+1/100 PASS here.
 
 ## 1. Start with the UB probes
 
@@ -50,7 +56,7 @@ the production mixed Plan in the same failed device context.
 On success, verify the marker also records:
 
 ```text
-read_regions=topk,slot_to_token
+read_regions=all_seven_production_regions
 output_path=simt_gm_store
 ```
 
