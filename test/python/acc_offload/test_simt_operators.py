@@ -421,6 +421,13 @@ def test_mixed_ub_plan_source_contract():
     assert "*epochOut = currentEpoch;" in mixed
     assert "tokenPosOut[LRU_MIXED_MAX_TOKEN - 2] = evictableCount;" in mixed
     assert "tokenPosOut[LRU_MIXED_MAX_TOKEN - 1] = hitCount;" in mixed
+    assert "auto *markBytes = reinterpret_cast<uint8_t *>(markRow);" in mixed
+    assert "auto *posBytes = reinterpret_cast<uint8_t *>(posRow);" in mixed
+    assert "auto *epochBytes = reinterpret_cast<uint8_t *>(epoch);" in mixed
+    assert "reinterpret_cast<GM_ADDR>(markRow)" not in mixed
+    assert "reinterpret_cast<GM_ADDR>(posRow)" not in mixed
+    assert "reinterpret_cast<GM_ADDR>(epoch)" not in mixed
+    assert "markBytes, posBytes, epochBytes, row" in mixed
     assert "NEEDS_SERVER_CONFIRMATION" in mixed
     for ordered_loop in (
         "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",

@@ -230,6 +230,12 @@ extern "C" void OffloadOpsLruCompactPlanMixedUb(
     auto *posRow = reinterpret_cast<int32_t *>(token_pos_workspace) +
                    workspaceIndex * max_token;
     auto *epoch = reinterpret_cast<int32_t *>(epochs) + workspaceIndex;
+    // Bisheng rejects a direct int32_t* -> GM_ADDR address-space cast in a
+    // mixed translation unit. Pass ordinary byte pointers through the Host
+    // launch wrapper, matching the server-validated Probe launch pattern.
+    auto *markBytes = reinterpret_cast<uint8_t *>(markRow);
+    auto *posBytes = reinterpret_cast<uint8_t *>(posRow);
+    auto *epochBytes = reinterpret_cast<uint8_t *>(epoch);
 
     OffloadLruCompactPlanMixedUbKernel<<<1, LRU_MIXED_UB_PAYLOAD_BYTES, stream>>>(
         reinterpret_cast<GM_ADDR>(topk_indices),
@@ -238,7 +244,5 @@ extern "C" void OffloadOpsLruCompactPlanMixedUb(
         reinterpret_cast<GM_ADDR>(current_slots),
         reinterpret_cast<GM_ADDR>(miss_count),
         reinterpret_cast<GM_ADDR>(miss_tokens),
-        reinterpret_cast<GM_ADDR>(markRow),
-        reinterpret_cast<GM_ADDR>(posRow),
-        reinterpret_cast<GM_ADDR>(epoch), row);
+        markBytes, posBytes, epochBytes, row);
 }
