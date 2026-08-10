@@ -8,6 +8,7 @@
 
 #include <cstdint>
 
+#include "c_api/asc_simd.h"
 #include "kernel_operator.h"
 #include "simt_api/asc_simt.h"
 
@@ -42,32 +43,31 @@ __aicore__ inline void SyncHardEvent()
     AscendC::WaitFlag<event>(eventId);
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void ReadAllProductionRegions(
-    __ubuf__ int32_t *workspace, __gm__ int32_t *output)
+__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void IncrementAllProductionRegions(
+    __ubuf__ int32_t *workspace)
 {
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
-        output[TOPK_OFFSET + pos] = workspace[TOPK_OFFSET + pos] + 1;
+        workspace[TOPK_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
-        output[SLOT_TO_TOKEN_OFFSET + pos] =
-            workspace[SLOT_TO_TOKEN_OFFSET + pos] + 1;
+        workspace[SLOT_TO_TOKEN_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
-        output[LRU_SLOTS_OFFSET + pos] = workspace[LRU_SLOTS_OFFSET + pos] + 1;
+        workspace[LRU_SLOTS_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
-        output[CURRENT_SLOTS_OFFSET + pos] = workspace[CURRENT_SLOTS_OFFSET + pos] + 1;
+        workspace[CURRENT_SLOTS_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
-        output[MISS_TOKENS_OFFSET + pos] = workspace[MISS_TOKENS_OFFSET + pos] + 1;
+        workspace[MISS_TOKENS_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
-        output[TOKEN_MARK_OFFSET + pos] = workspace[TOKEN_MARK_OFFSET + pos] + 1;
+        workspace[TOKEN_MARK_OFFSET + pos] += 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
-        output[TOKEN_POS_OFFSET + pos] = workspace[TOKEN_POS_OFFSET + pos] + 1;
+        workspace[TOKEN_POS_OFFSET + pos] += 1;
     }
 }
 
@@ -95,14 +95,19 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
                     MemFabricProbe::PROBE_UB_BLOCKS, 0, 0);
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::MTE2_V>();
 
-    asc_vf_call<MemFabricProbe::ReadAllProductionRegions>(
-        dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace, outputPtr);
+    asc_vf_call<MemFabricProbe::IncrementAllProductionRegions>(
+        dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace);
 
-    // Keep the server-validated VF completion handshake, but deliberately do
-    // not issue an MTE3 copy. This probe isolates dynamic-UB addressing from
-    // the dav-c310 copy_ubuf_to_gm target-feature failure.
+    // This explicit VF-to-MTE3 dependency is part of the server-validated
+    // mixed-programming sequence. The following arch3510 SIMD C API is the
+    // documented aligned UB-to-GM interface; unlike the rejected low-level
+    // copy_ubuf_to_gm intrinsic, it is declared for the vector target used by
+    // this mixed translation unit.
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::V_MTE3>();
-    AscendC::PipeBarrier<PIPE_ALL>();
+    asc_copy_ub2gm_align(
+        outputPtr, workspace, 1, MemFabricProbe::PROBE_UB_BYTES,
+        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+    asc_sync();
 }
 
 extern "C" void LaunchMixedVfUb88kProbe(

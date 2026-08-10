@@ -1,29 +1,31 @@
 # A5 mixed-UB Compact Plan server validation
 
-All items in this document are `NEEDS_SERVER_CONFIRMATION`. The implementation
-was prepared without CANN/Bisheng or an Ascend device and must not be described
-as compiled, correct, or faster until the server records the results below.
+The dynamic-UB addressing facts below were confirmed on the target A5 server.
+The new `asc_copy_ub2gm_align` MTE3 path remains
+`NEEDS_SERVER_CONFIRMATION`: this implementation was prepared without local
+CANN/Bisheng or an Ascend device and must not be described as compiled or
+runtime-correct until the server records the results below.
 
 The current 88 KiB probe uses the documented mixed-kernel dynamic-UB contract:
 one `extern __ubuf__` workspace and a launch-time `dyn_ub_size` of 90112 bytes.
 It deliberately does not use `TPipe::InitBuffer` or `LocalMemAllocator`, because
 those dynamic-memory allocation approaches share a base and must not be mixed.
-The VF receives one UB base, reads all seven production regions across the
-complete 0-88 KiB range, and writes the incremented values directly to GM.
-This replaces the earlier pointer/offset bisections, which had not first
-declared the 88 KiB launch-time dynamic-UB allocation.
+The VF receives one UB base and accesses all seven production regions across
+the complete 0-88 KiB range. A direct-SIMT-GM-store revision passed 1 and 100
+repetitions on A5. This closes the earlier pointer/offset bisections, which had
+not first declared the 88 KiB launch-time dynamic-UB allocation.
 
-The previous revision did not reach runtime: Bisheng rejected
+An earlier revision did not reach runtime: Bisheng rejected
 `copy_ubuf_to_gm` for the dav-c310 target feature. That does not determine
-whether the dynamic-UB allocation works. The current probe therefore contains
-no UB-to-GM MTE3 copy. It validates only MTE2 input, dynamic-UB access, and
-direct SIMT GM output.
+whether UB-to-GM MTE3 works through the supported arch3510 API. The current
+probe instead uses `asc_copy_ub2gm_align`, as declared by the official SIMD C
+API for `int32_t` on the vector target.
 
-The next revision then validated explicit dynamic UB at offsets 0 and 8 KiB
-for both 1 and 100 repetitions on A5. This final address probe keeps that exact
-path and extends only the read/validation range to all seven regions. Do not
-resume 8 KiB/40 KiB, multiple-pointer, or `TPipe`-workspace bisections after a
-1/100 PASS here.
+The MTE3 probe keeps the already proven allocation and address path. It changes
+only the output mechanism: SIMT modifies the full workspace in place,
+`V_MTE3` establishes the dependency, and `asc_copy_ub2gm_align` copies the
+complete 88 KiB to GM. Do not resume 8 KiB/40 KiB, multiple-pointer, or
+`TPipe`-workspace bisections.
 
 ## 1. Start with the UB probes
 
@@ -56,9 +58,22 @@ the production mixed Plan in the same failed device context.
 On success, verify the marker also records:
 
 ```text
-read_regions=all_seven_production_regions
-output_path=simt_gm_store
+modified_regions=all_seven_production_regions
+output_path=asc_copy_ub2gm_align
 ```
+
+This proves the isolated path:
+
+```text
+GM -> MTE2 -> 88 KiB dynamic UB -> MTE2_V
+   -> SIMT in-place update -> V_MTE3
+   -> asc_copy_ub2gm_align -> GM
+```
+
+If compilation reports that `asc_copy_ub2gm_align` or `c_api/asc_simd.h` is
+not available in the installed CANN 9.1.0 package, save the exact header and
+target-feature diagnostics. Do not restore `copy_ubuf_to_gm` and do not modify
+the production Plan in response to this isolated failure.
 
 ## 2. Build and install `simt_lru`
 

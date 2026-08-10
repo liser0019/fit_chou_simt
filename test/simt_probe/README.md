@@ -152,16 +152,23 @@ There is exactly one dynamic-UB allocation method, one UB base passed to the
 VF, and no `TBuf`, `TQue`, `LocalMemAllocator`, or double buffering. Because
 the 88 KiB GM and UB payloads are contiguous and 32-byte aligned, the probe
 uses one raw MTE2 `copy_gm_to_ubuf`; padding is unnecessary. After `MTE2_V`,
-the VF reads all seven production regions from offset 0 through the end of the
-88 KiB workspace, adds one, and writes the complete validation payload directly
-to a GM output pointer.
+the VF updates all seven production regions in place from offset 0 through the
+end of the 88 KiB workspace. After the already validated `V_MTE3` dependency,
+the probe copies the full workspace back to GM with the arch3510 SIMD C API:
 
-The probe deliberately contains no `copy_ubuf_to_gm`. The first explicit
-dynamic-UB version failed device compilation because that intrinsic did not
-support the selected dav-c310 target feature. `V_MTE3` remains only as the
-already validated VF-completion handshake; no MTE3 data movement follows it.
-This isolates dynamic-UB declaration/addressing from the separate MTE3 API
-compatibility question.
+```cpp
+asc_copy_ub2gm_align(
+    output, workspace, 1, 88 * 1024,
+    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+```
+
+This is intentionally not the rejected low-level `copy_ubuf_to_gm` intrinsic.
+The candidate is declared for `int32_t` in
+`c_api/vector_datamove/vector_datamove.h`, is exposed through
+`c_api/asc_simd.h`, and is the aligned UB-to-GM API for the vector target used
+by this mixed translation unit. Whether the exact CANN 9.1.0/Bisheng 15.0.5
+installation accepts and executes this 88 KiB call remains
+`NEEDS_SERVER_CONFIRMATION`.
 
 | Buffer | UB range | Payload |
 | --- | ---: | ---: |
@@ -174,28 +181,25 @@ compatibility question.
 | `token_pos` | 72-88 KiB | 16 KiB |
 
 The mixed-programming UB model reserves 8 KiB and requires at least 32 KiB for
-SIMT Data Cache. The 88 KiB request is below the documented maximum dynamic-UB
-budget when no static UB is declared, but Bisheng acceptance and runtime
-behavior on the exact CANN 9.1.0/A5 environment remain
-`NEEDS_SERVER_CONFIRMATION`.
+SIMT Data Cache. The explicit 88 KiB dynamic-UB allocation and full-range VF
+access have passed 1 and 100 repetitions on the target A5 server. Only the new
+MTE3 API call in this revision remains `NEEDS_SERVER_CONFIRMATION`.
 
 ## Result status
 
-The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) was reported as
-passing 1000 cases on the target A5 server. Later 88 KiB variants that used
+The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) passed 1000 cases
+on the target A5 server. Later 88 KiB variants that used
 `TPipe::InitBuffer` while launching with a null dynamic-UB argument raised
 507035 when the VF accessed a nonzero region. Those pointer/offset bisections
-are now paused: they did not first establish the documented 88 KiB dynamic-UB
+are closed: they did not first establish the documented 88 KiB dynamic-UB
 launch allocation. The first explicit-dynamic-UB attempt then stopped at
 compile time because `copy_ubuf_to_gm` was unsupported for the target feature;
-it never tested dynamic UB at runtime. This revision bypasses that MTE3
-intrinsic and tests the more fundamental contract through direct SIMT GM
-stores. Its compile and runtime status are `NEEDS_SERVER_CONFIRMATION`; the
-production mixed Plan remains unchanged.
+it never tested dynamic UB at runtime. The direct-SIMT-GM-store revision then
+passed both 1 and 100 repetitions while reading all seven regions across the
+complete 0-88 KiB range. Dynamic-UB declaration and addressing are therefore
+server-confirmed and no further offset, pointer, or `TBuf` bisection is planned.
 
-The immediately preceding explicit-dynamic-UB revision was subsequently
-reported as passing both 1 and 100 repetitions while reading the first two
-regions (offsets 0 and 8 KiB) and writing results directly to GM. The current
-revision is the final UB-addressing probe: it extends that already passing path
-to all seven regions and the complete 0-88 KiB range. If it passes 1/100
-repetitions, no further UB offset or pointer bisection is planned.
+The current revision changes only the output path: the VF modifies the same
+validated dynamic UB in place and `asc_copy_ub2gm_align` performs the full
+88 KiB MTE3 copy. Its compile and runtime status are
+`NEEDS_SERVER_CONFIRMATION`; the production mixed Plan remains unchanged.

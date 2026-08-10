@@ -429,10 +429,13 @@ def test_mixed_ub_plan_source_contract():
     assert "extern __ubuf__ int32_t workspace[]" in probe
     assert "copy_gm_to_ubuf(workspace" in probe
     assert "copy_ubuf_to_gm(" not in probe
-    assert "inline void ReadAllProductionRegions(" in probe
+    assert '#include "c_api/asc_simd.h"' in probe
+    assert "inline void IncrementAllProductionRegions(" in probe
     assert "__ubuf__ int32_t *workspace" in probe
-    assert "__gm__ int32_t *output" in probe
-    assert "output[TOPK_OFFSET + pos] = workspace[TOPK_OFFSET + pos] + 1" in probe
+    assert "__gm__ int32_t *output" not in probe.split(
+        "inline void IncrementAllProductionRegions(", maxsplit=1
+    )[1].split("} // namespace MemFabricProbe", maxsplit=1)[0]
+    assert "workspace[TOPK_OFFSET + pos] += 1" in probe
     for region in (
         "SLOT_TO_TOKEN",
         "LRU_SLOTS",
@@ -441,7 +444,11 @@ def test_mixed_ub_plan_source_contract():
         "TOKEN_MARK",
         "TOKEN_POS",
     ):
-        assert f"workspace[{region}_OFFSET + pos] + 1" in probe
+        assert f"workspace[{region}_OFFSET + pos] += 1" in probe
+    assert "asc_copy_ub2gm_align(" in probe
+    assert "outputPtr, workspace, 1, MemFabricProbe::PROBE_UB_BYTES" in probe
+    assert "asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM" in probe
+    assert "asc_sync();" in probe
     assert "<<<1, MemFabricProbe::PROBE_UB_BYTES, stream>>>" in probe
     assert "reinterpret_cast<GM_ADDR>(input)" not in probe
     assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe

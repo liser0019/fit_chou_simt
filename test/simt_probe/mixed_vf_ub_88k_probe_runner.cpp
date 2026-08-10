@@ -94,8 +94,8 @@ int main(int argc, char **argv)
                   << " repetitions=" << repetitions
                   << " dynamic_ub_bytes=" << INPUT_BYTES
                   << " validated_output_bytes=" << OUTPUT_BYTES
-                  << " read_regions=all_seven_production_regions"
-                  << " output_path=simt_gm_store"
+                  << " modified_regions=all_seven_production_regions"
+                  << " output_path=asc_copy_ub2gm_align"
                   << " allocation=extern_dynamic_ub" << std::endl;
         exitCode = EXIT_SUCCESS;
     } while (false);
