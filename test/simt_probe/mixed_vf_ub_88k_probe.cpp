@@ -39,14 +39,11 @@ __aicore__ inline void SyncHardEvent()
     AscendC::WaitFlag<event>(eventId);
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void TouchProductionBuffers(
-    __ubuf__ int32_t *topk, __ubuf__ int32_t *slotToToken)
+__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void TouchSlotToToken(
+    __ubuf__ int32_t *slotToToken)
 {
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
-        topk[pos] += 1;
-    }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
         slotToToken[pos] += 1;
     }
@@ -98,9 +95,8 @@ public:
         CopyIn(tokenPos, tokenPosInput_, CAPACITY_BYTES);
 
         SyncHardEvent<AscendC::HardEvent::MTE2_V>();
-        asc_vf_call<TouchProductionBuffers>(
+        asc_vf_call<TouchSlotToToken>(
             dim3(PROBE_SIMT_THREADS),
-            reinterpret_cast<__ubuf__ int32_t *>(topk.GetPhyAddr()),
             reinterpret_cast<__ubuf__ int32_t *>(slotToToken.GetPhyAddr()));
         SyncHardEvent<AscendC::HardEvent::V_MTE3>();
 

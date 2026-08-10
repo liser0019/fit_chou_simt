@@ -425,10 +425,12 @@ def test_mixed_ub_plan_source_contract():
     assert "HardEvent::V_MTE3" in probe
     assert "TQue<" not in probe
     assert probe.count("pipe_.InitBuffer(") == 1
-    assert probe.count(".GetPhyAddr()") == 2
+    assert probe.count(".GetPhyAddr()") == 1
     probe_vf = probe.split("class MixedVfUb88kProbe", maxsplit=1)[0]
     assert "workspace +" not in probe_vf
-    assert "__ubuf__ int32_t *topk, __ubuf__ int32_t *slotToToken" in probe_vf
+    assert "inline void TouchSlotToToken(" in probe_vf
+    assert "__ubuf__ int32_t *slotToToken" in probe_vf
+    assert "__ubuf__ int32_t *topk" not in probe_vf
     assert "reinterpret_cast<GM_ADDR>(input)" not in probe
     assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe
 

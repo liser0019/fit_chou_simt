@@ -5,10 +5,11 @@ was prepared without CANN/Bisheng or an Ascend device and must not be described
 as compiled, correct, or faster until the server records the results below.
 
 The current 88 KiB probe uses one contiguous `TBuf`. The outer AscendC kernel
-derives two sub-LocalTensor addresses (`topk` at 0 and `slot_to_token` at 8 KiB)
-and passes both to the VF; the VF performs no nonzero pointer arithmetic. It
-replaces both the seven-independent-`TBuf` experiment and the single-base VF
-offset experiment, which raised 507035 when touching a second region.
+derives only the `slot_to_token` sub-LocalTensor address at 8 KiB and passes it
+as the VF's only UB pointer; the VF performs no pointer arithmetic. The prior
+single-allocation test that passed both offset-zero and offset-8-KiB addresses
+raised 507035. This experiment distinguishes a nonzero-address problem from a
+multiple-UB-argument problem.
 
 ## 1. Start with the UB probes
 
@@ -34,7 +35,7 @@ MIXED_VF_UB_PROBE_PASS
 MIXED_VF_UB_88K_PROBE_PASS
 ```
 
-Stop if this two-address 88 KiB probe fails to compile, reports an UB resource error, or
+Stop if this single-nonzero-address 88 KiB probe fails to compile, reports an UB resource error, or
 raises a device exception. Save the complete Bisheng/runtime log. Do not run
 the production mixed Plan in the same failed device context.
 
@@ -99,7 +100,7 @@ python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub.log
 ```
 
-Do not enable the production `mixed_ub` backend merely because this two-address
+Do not enable the production `mixed_ub` backend merely because this address
 probe was built. First require its runtime PASS; then update the production VF
 to use outer-derived addresses for all seven regions in a follow-up commit.
 

@@ -140,10 +140,11 @@ save the log, and restore the device/container before retrying.
 
 The second probe allocates one contiguous 88 KiB `TBuf`. Threads in the one
 SIMT VF invocation share this workspace; it is not replicated per thread. This
-iteration asks the outer AscendC kernel to create `topk` and `slot_to_token`
-sub-LocalTensors and pass their already-derived `GetPhyAddr()` values to the VF.
-The VF performs no nonzero UB pointer arithmetic. The other five regions still
-participate in MTE2/MTE3 copies but are expected to remain unchanged. There is
+iteration asks the outer AscendC kernel to create only the `slot_to_token`
+sub-LocalTensor at the nonzero 8 KiB offset and pass its `GetPhyAddr()` value as
+the VF's only UB pointer. The VF performs no UB pointer arithmetic. All seven
+regions still participate in MTE2/MTE3 copies, but only `slot_to_token` is
+expected to change. There is
 deliberately no `TQue` and no double buffering.
 
 | Buffer | UB range | Payload |
@@ -167,7 +168,8 @@ temporary resources, and SIMT DCache sharing still apply. Consequently the
 The small Probe C pattern (`MTE2_V -> asc_vf_call -> V_MTE3`) was reported as
 passing 1000 cases on the target A5 server. A subsequent seven-`TBuf` 88 KiB
 experiment compiled, and succeeded when the VF touched only the first buffer,
-but raised 507035 when it also touched another independent `TBuf`. The current
-single-allocation/two-outer-derived-address variant has not been run; its
-runtime status is `NEEDS_SERVER_CONFIRMATION`. Production Plan remains on the
-previous single-base implementation until this probe passes.
+but raised 507035 when it also touched another independent `TBuf`. A following
+single-allocation/two-outer-derived-address test also raised 507035. The current
+single nonzero-offset address variant distinguishes an address-range problem
+from a multiple-UB-argument problem; its runtime status is
+`NEEDS_SERVER_CONFIRMATION`. Production Plan remains unchanged.
