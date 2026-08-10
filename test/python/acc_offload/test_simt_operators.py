@@ -445,9 +445,11 @@ def test_mixed_ub_plan_source_contract():
         "TOKEN_POS",
     ):
         assert f"workspace[{region}_OFFSET + pos] += 1" in probe
-    assert "asc_copy_ub2gm_align(" in probe
-    assert "outputPtr, workspace, 1, MemFabricProbe::PROBE_UB_BYTES" in probe
-    assert "asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM" in probe
+    assert (
+        "asc_copy_ub2gm_align(outputPtr, workspace, "
+        "MemFabricProbe::PROBE_UB_BYTES)" in probe
+    )
+    assert "asc_store_l2_cache_mode" not in probe
     assert "asc_sync();" in probe
     assert "<<<1, MemFabricProbe::PROBE_UB_BYTES, stream>>>" in probe
     assert "reinterpret_cast<GM_ADDR>(input)" not in probe

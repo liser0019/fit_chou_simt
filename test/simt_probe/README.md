@@ -157,9 +157,7 @@ end of the 88 KiB workspace. After the already validated `V_MTE3` dependency,
 the probe copies the full workspace back to GM with the arch3510 SIMD C API:
 
 ```cpp
-asc_copy_ub2gm_align(
-    output, workspace, 1, 88 * 1024,
-    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 0, 0);
+asc_copy_ub2gm_align(output, workspace, 88 * 1024);
 ```
 
 This is intentionally not the rejected low-level `copy_ubuf_to_gm` intrinsic.
