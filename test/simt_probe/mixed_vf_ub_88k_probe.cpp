@@ -35,14 +35,6 @@ static_assert(PROBE_UB_BYTES % 32U == 0, "dynamic UB copy must be 32-byte aligne
 static_assert(WORKSPACE_ELEMENTS * sizeof(int32_t) == PROBE_UB_BYTES,
               "probe offsets do not cover the dynamic UB payload");
 
-template<AscendC::HardEvent event>
-__aicore__ inline void SyncHardEvent()
-{
-    auto eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
-    AscendC::SetFlag<event>(eventId);
-    AscendC::WaitFlag<event>(eventId);
-}
-
 __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void IncrementAllProductionRegions(
     __ubuf__ int32_t *workspace)
 {
@@ -76,16 +68,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void IncrementAll
 extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
     GM_ADDR input, GM_ADDR output)
 {
+    AscendC::InitSocState();
+    constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);
+    constexpr event_t V_MTE3_EVENT = static_cast<event_t>(1);
+
     // CANN's mixed SIMD+SIMT model requires dynamic UB to be declared by one
     // allocation method and sized by the second launch parameter. Do not add
-    // TPipe::InitBuffer or LocalMemAllocator allocation for this workspace:
-    // those methods start at the same dynamic-UB base and would overlap it.
+    // a framework-managed UB allocation for this workspace: allocation
+    // methods share the same dynamic-UB base and would overlap it.
     extern __ubuf__ int32_t workspace[];
 
-    // A TPipe object is retained only to own the hard-event IDs used by the
-    // already server-validated MTE2_V/V_MTE3 synchronization sequence. It does
-    // not allocate UB in this probe.
-    AscendC::TPipe pipe;
     auto *inputPtr = reinterpret_cast<__gm__ int32_t *>(input);
     auto *outputPtr = reinterpret_cast<__gm__ int32_t *>(output);
 
@@ -93,7 +85,8 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
     // MTE transfer is sufficient and no DataCopyPad tail handling is needed.
     copy_gm_to_ubuf(workspace, inputPtr, 0, 1,
                     MemFabricProbe::PROBE_UB_BLOCKS, 0, 0);
-    MemFabricProbe::SyncHardEvent<AscendC::HardEvent::MTE2_V>();
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
 
     asc_vf_call<MemFabricProbe::IncrementAllProductionRegions>(
         dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace);
@@ -103,7 +96,8 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
     // documented aligned UB-to-GM interface; unlike the rejected low-level
     // copy_ubuf_to_gm intrinsic, it is declared for the vector target used by
     // this mixed translation unit.
-    MemFabricProbe::SyncHardEvent<AscendC::HardEvent::V_MTE3>();
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);
     asc_copy_ub2gm_align(outputPtr, workspace, MemFabricProbe::PROBE_UB_BYTES);
     AscendC::PipeBarrier<PIPE_ALL>();
 }

@@ -423,9 +423,20 @@ def test_mixed_ub_plan_source_contract():
     assert 'extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel' in probe
     assert "HardEvent::MTE2_V" in probe
     assert "HardEvent::V_MTE3" in probe
-    assert "TQue<" not in probe
+    assert "AscendC::InitSocState();" in probe
+    assert "constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);" in probe
+    assert "constexpr event_t V_MTE3_EVENT = static_cast<event_t>(1);" in probe
+    assert "AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);" in probe
+    assert "AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);" in probe
+    assert "AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);" in probe
+    assert "AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);" in probe
+    assert "TQue" not in probe
+    assert "TBuf" not in probe
+    assert "TPipe" not in probe
     assert ".InitBuffer(" not in probe
-    assert "LocalMemAllocator allocator" not in probe
+    assert "LocalMemAllocator" not in probe
+    assert "GetTPipePtr" not in probe
+    assert "FetchEventID" not in probe
     assert "extern __ubuf__ int32_t workspace[]" in probe
     assert "copy_gm_to_ubuf(workspace" in probe
     assert "copy_ubuf_to_gm(" not in probe
