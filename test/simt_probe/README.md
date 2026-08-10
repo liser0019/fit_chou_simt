@@ -127,7 +127,7 @@ Expected terminal marker:
 
 ```text
 MIXED_VF_UB_PROBE_PASS device=0 repetitions=100 cases_per_repetition=10
-MIXED_VF_UB_88K_PROBE_PASS device=0 repetitions=100 payload_bytes=90112
+MIXED_VF_UB_88K_PROBE_PASS device=0 repetitions=100 dynamic_ub_bytes=90112
 ```
 
 The tested counts are `1, 7, 8, 31, 32, 33, 127, 128, 255, 256` int32
@@ -151,10 +151,16 @@ MixedVfUb88kProbeKernel<<<1, 88 * 1024, stream>>>(...);
 There is exactly one dynamic-UB allocation method, one UB base passed to the
 VF, and no `TBuf`, `TQue`, `LocalMemAllocator`, or double buffering. Because
 the 88 KiB GM and UB payloads are contiguous and 32-byte aligned, the probe
-uses one raw MTE2 `copy_gm_to_ubuf` and one raw MTE3 `copy_ubuf_to_gm`; padding
-is unnecessary. The server-validated `MTE2_V -> asc_vf_call -> V_MTE3`
-synchronization remains unchanged. The VF increments `topk` and
-`slot_to_token`; every other region must be copied without modification.
+uses one raw MTE2 `copy_gm_to_ubuf`; padding is unnecessary. After `MTE2_V`,
+the VF reads `topk` and `slot_to_token` from offsets 0 and 8 KiB, adds one, and
+writes the two validation regions directly to a GM output pointer.
+
+The probe deliberately contains no `copy_ubuf_to_gm`. The first explicit
+dynamic-UB version failed device compilation because that intrinsic did not
+support the selected dav-c310 target feature. `V_MTE3` remains only as the
+already validated VF-completion handshake; no MTE3 data movement follows it.
+This isolates dynamic-UB declaration/addressing from the separate MTE3 API
+compatibility question.
 
 | Buffer | UB range | Payload |
 | --- | ---: | ---: |
@@ -179,6 +185,9 @@ passing 1000 cases on the target A5 server. Later 88 KiB variants that used
 `TPipe::InitBuffer` while launching with a null dynamic-UB argument raised
 507035 when the VF accessed a nonzero region. Those pointer/offset bisections
 are now paused: they did not first establish the documented 88 KiB dynamic-UB
-launch allocation. This probe tests that more fundamental contract. Its
-compile and runtime status are `NEEDS_SERVER_CONFIRMATION`; the production
-mixed Plan remains unchanged.
+launch allocation. The first explicit-dynamic-UB attempt then stopped at
+compile time because `copy_ubuf_to_gm` was unsupported for the target feature;
+it never tested dynamic UB at runtime. This revision bypasses that MTE3
+intrinsic and tests the more fundamental contract through direct SIMT GM
+stores. Its compile and runtime status are `NEEDS_SERVER_CONFIRMATION`; the
+production mixed Plan remains unchanged.

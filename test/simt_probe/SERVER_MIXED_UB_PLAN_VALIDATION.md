@@ -8,9 +8,16 @@ The current 88 KiB probe uses the documented mixed-kernel dynamic-UB contract:
 one `extern __ubuf__` workspace and a launch-time `dyn_ub_size` of 90112 bytes.
 It deliberately does not use `TPipe::InitBuffer` or `LocalMemAllocator`, because
 those dynamic-memory allocation approaches share a base and must not be mixed.
-The VF receives one UB base and modifies the `topk` and `slot_to_token` regions.
+The VF receives one UB base, reads `topk` and `slot_to_token` at offsets 0 and
+8 KiB, and writes the incremented values directly to GM.
 This replaces the earlier pointer/offset bisections, which had not first
 declared the 88 KiB launch-time dynamic-UB allocation.
+
+The previous revision did not reach runtime: Bisheng rejected
+`copy_ubuf_to_gm` for the dav-c310 target feature. That does not determine
+whether the dynamic-UB allocation works. The current probe therefore contains
+no UB-to-GM MTE3 copy. It validates only MTE2 input, dynamic-UB access, and
+direct SIMT GM output.
 
 ## 1. Start with the UB probes
 
@@ -39,6 +46,13 @@ MIXED_VF_UB_88K_PROBE_PASS
 Stop if this explicitly sized dynamic-UB probe fails to compile, reports a UB resource error, or
 raises a device exception. Save the complete Bisheng/runtime log. Do not run
 the production mixed Plan in the same failed device context.
+
+On success, verify the marker also records:
+
+```text
+read_regions=topk,slot_to_token
+output_path=simt_gm_store
+```
 
 ## 2. Build and install `simt_lru`
 

@@ -15,12 +15,10 @@ extern "C" void LaunchMixedVfUb88kProbe(
     uint64_t *input, uint64_t *output, void *stream);
 
 namespace {
-constexpr size_t PROBE_ELEMENTS = 22528;
-constexpr size_t PROBE_BYTES = PROBE_ELEMENTS * sizeof(int32_t);
-constexpr size_t TOPK_BEGIN = 0;
-constexpr size_t TOPK_END = TOPK_BEGIN + 2048;
-constexpr size_t SLOT_TO_TOKEN_BEGIN = 2048;
-constexpr size_t SLOT_TO_TOKEN_END = SLOT_TO_TOKEN_BEGIN + 4096;
+constexpr size_t INPUT_ELEMENTS = 22528;
+constexpr size_t INPUT_BYTES = INPUT_ELEMENTS * sizeof(int32_t);
+constexpr size_t OUTPUT_ELEMENTS = 2048 + 4096;
+constexpr size_t OUTPUT_BYTES = OUTPUT_ELEMENTS * sizeof(int32_t);
 
 bool CheckAcl(aclError result, const char *operation)
 {
@@ -41,8 +39,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    std::vector<int32_t> input(PROBE_ELEMENTS);
-    std::vector<int32_t> output(PROBE_ELEMENTS);
+    std::vector<int32_t> input(INPUT_ELEMENTS);
+    std::vector<int32_t> output(OUTPUT_ELEMENTS);
     bool aclInitialized = false;
     bool deviceSelected = false;
     aclrtStream stream = nullptr;
@@ -56,32 +54,32 @@ int main(int argc, char **argv)
         if (!CheckAcl(aclrtSetDevice(deviceId), "aclrtSetDevice")) break;
         deviceSelected = true;
         if (!CheckAcl(aclrtCreateStream(&stream), "aclrtCreateStream")) break;
-        if (!CheckAcl(aclrtMalloc(&deviceInput, PROBE_BYTES, ACL_MEM_MALLOC_HUGE_FIRST),
+        if (!CheckAcl(aclrtMalloc(&deviceInput, INPUT_BYTES, ACL_MEM_MALLOC_HUGE_FIRST),
                       "aclrtMalloc(input)")) break;
-        if (!CheckAcl(aclrtMalloc(&deviceOutput, PROBE_BYTES, ACL_MEM_MALLOC_HUGE_FIRST),
+        if (!CheckAcl(aclrtMalloc(&deviceOutput, OUTPUT_BYTES, ACL_MEM_MALLOC_HUGE_FIRST),
                       "aclrtMalloc(output)")) break;
 
         bool passed = true;
         for (uint32_t iteration = 0; iteration < repetitions && passed; ++iteration) {
-            for (size_t index = 0; index < PROBE_ELEMENTS; ++index) {
+            for (size_t index = 0; index < INPUT_ELEMENTS; ++index) {
                 input[index] = static_cast<int32_t>(iteration * 100003U + index);
+            }
+            for (size_t index = 0; index < OUTPUT_ELEMENTS; ++index) {
                 output[index] = 0;
             }
-            passed = CheckAcl(aclrtMemcpy(deviceInput, PROBE_BYTES, input.data(), PROBE_BYTES,
+            passed = CheckAcl(aclrtMemcpy(deviceInput, INPUT_BYTES, input.data(), INPUT_BYTES,
                                           ACL_MEMCPY_HOST_TO_DEVICE), "aclrtMemcpy(H2D)") &&
-                     CheckAcl(aclrtMemset(deviceOutput, PROBE_BYTES, 0, PROBE_BYTES), "aclrtMemset");
+                     CheckAcl(aclrtMemset(deviceOutput, OUTPUT_BYTES, 0, OUTPUT_BYTES),
+                              "aclrtMemset");
             if (!passed) break;
             LaunchMixedVfUb88kProbe(reinterpret_cast<uint64_t *>(deviceInput),
                                      reinterpret_cast<uint64_t *>(deviceOutput), stream);
             passed = CheckAcl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream") &&
-                     CheckAcl(aclrtMemcpy(output.data(), PROBE_BYTES, deviceOutput, PROBE_BYTES,
+                     CheckAcl(aclrtMemcpy(output.data(), OUTPUT_BYTES, deviceOutput, OUTPUT_BYTES,
                                           ACL_MEMCPY_DEVICE_TO_HOST), "aclrtMemcpy(D2H)");
             if (!passed) break;
-            for (size_t index = 0; index < PROBE_ELEMENTS; ++index) {
-                const bool topk = index >= TOPK_BEGIN && index < TOPK_END;
-                const bool slotToToken =
-                    index >= SLOT_TO_TOKEN_BEGIN && index < SLOT_TO_TOKEN_END;
-                const int32_t expected = input[index] + (topk || slotToToken ? 1 : 0);
+            for (size_t index = 0; index < OUTPUT_ELEMENTS; ++index) {
+                const int32_t expected = input[index] + 1;
                 if (output[index] != expected) {
                     std::cerr << "ERROR: iteration=" << iteration << " index=" << index
                               << " expected=" << expected
@@ -94,8 +92,10 @@ int main(int argc, char **argv)
         if (!passed) break;
         std::cout << "MIXED_VF_UB_88K_PROBE_PASS device=" << deviceId
                   << " repetitions=" << repetitions
-                  << " payload_bytes=" << PROBE_BYTES
-                  << " touched_regions=topk,slot_to_token"
+                  << " dynamic_ub_bytes=" << INPUT_BYTES
+                  << " validated_output_bytes=" << OUTPUT_BYTES
+                  << " read_regions=topk,slot_to_token"
+                  << " output_path=simt_gm_store"
                   << " allocation=extern_dynamic_ub" << std::endl;
         exitCode = EXIT_SUCCESS;
     } while (false);

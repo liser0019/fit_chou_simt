@@ -42,16 +42,17 @@ __aicore__ inline void SyncHardEvent()
     AscendC::WaitFlag<event>(eventId);
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void TouchTopkAndSlotToToken(
-    __ubuf__ int32_t *workspace)
+__simt_vf__ __aicore__ LAUNCH_BOUND(PROBE_SIMT_THREADS) inline void ReadTopkAndSlotToToken(
+    __ubuf__ int32_t *workspace, __gm__ int32_t *output)
 {
     uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t pos = index; pos < TOPK_ELEMENTS; pos += stride) {
-        workspace[TOPK_OFFSET + pos] += 1;
+        output[TOPK_OFFSET + pos] = workspace[TOPK_OFFSET + pos] + 1;
     }
     for (uint32_t pos = index; pos < CAPACITY_ELEMENTS; pos += stride) {
-        workspace[SLOT_TO_TOKEN_OFFSET + pos] += 1;
+        output[SLOT_TO_TOKEN_OFFSET + pos] =
+            workspace[SLOT_TO_TOKEN_OFFSET + pos] + 1;
     }
 }
 
@@ -79,12 +80,13 @@ extern "C" __global__ __vector__ void MixedVfUb88kProbeKernel(
                     MemFabricProbe::PROBE_UB_BLOCKS, 0, 0);
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::MTE2_V>();
 
-    asc_vf_call<MemFabricProbe::TouchTopkAndSlotToToken>(
-        dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace);
+    asc_vf_call<MemFabricProbe::ReadTopkAndSlotToToken>(
+        dim3(MemFabricProbe::PROBE_SIMT_THREADS), workspace, outputPtr);
 
+    // Keep the server-validated VF completion handshake, but deliberately do
+    // not issue an MTE3 copy. This probe isolates dynamic-UB addressing from
+    // the dav-c310 copy_ubuf_to_gm target-feature failure.
     MemFabricProbe::SyncHardEvent<AscendC::HardEvent::V_MTE3>();
-    copy_ubuf_to_gm(outputPtr, workspace, 0, 1,
-                    MemFabricProbe::PROBE_UB_BLOCKS, 0, 0);
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
