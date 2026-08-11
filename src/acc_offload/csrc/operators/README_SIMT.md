@@ -75,6 +75,9 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 # Experimental deterministic thread-sweep mixed-UB Plan.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
 
+# Experimental single-kernel Reset/Prepare/Plan/Assign/Rebuild fusion.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused
+
 # Optional compile-time-specialized lane count; defaults to the validated 128.
 export MF_LRU_COMPACT_PARALLEL_THREADS=256
 ```
@@ -100,6 +103,20 @@ threads  scratch bytes  dynamic UB bytes
 Both selectors are cached once per process, so thread sweeps require one
 process per value. An unsupported thread string logs an explicit error and
 uses `simt_gm`; it is never silently changed to another parallel width.
+
+`mixed_ub_fused` is a separate 1024-lane production-shape experiment. It
+preserves the seven golden 88 KiB region offsets, appends an 8 KiB
+`miss_slots` region and 16416 bytes of scan/control scratch, and launches one
+114720-byte dynamic-UB mixed kernel per row. Reset, Prepare, the validated
+Hillis-Steele Plan, Assign, and Rebuild communicate only through that UB
+lifetime. Final externally visible state is published with parallel SIMT
+direct-GM stores; V1 deliberately does not use MTE3, atomics, warp scans,
+double buffering, or a new-request fast path.
+
+The fused backend remains `NEEDS_SERVER_CONFIRMATION` for Bisheng compilation,
+A5 correctness, 100/1000-round determinism, and latency. The existing
+`simt_gm`, serial `mixed_ub`, and `mixed_ub_parallel` backends are unchanged and
+remain available as rollback/parity references.
 
 The serial `mixed_ub` and 128-thread `mixed_ub_parallel` production shapes have
 been built and validated on A5. Bisheng acceptance, correctness, and

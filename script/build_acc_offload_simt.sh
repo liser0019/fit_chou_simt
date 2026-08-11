@@ -83,7 +83,8 @@ case "${selected_kernel_impl}" in
         kernel_libraries=("${aiv_kernel_library}" "${simt_kernel_library}")
         build_device_library "${aiv_kernel_library}" aiv \
             acc_offload_sparse_copy.cpp \
-            acc_offload_lru_compact_mixed_ub.cpp
+            acc_offload_lru_compact_mixed_ub.cpp \
+            acc_offload_lru_compact_fused_ub.cpp
         build_device_library "${simt_kernel_library}" simt \
             acc_offload_lru_compact_simt.cpp \
             acc_offload_lru_resident_addrs_simt.cpp
@@ -107,11 +108,15 @@ esac
     if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
         echo "kernel_library_aiv=${aiv_kernel_library}"
         echo "kernel_library_simt=${simt_kernel_library}"
-        echo "lru_plan_backends=simt_gm,mixed_ub"
+        echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,mixed_ub_fused"
         echo "lru_plan_default=simt_gm"
         echo "mixed_ub_payload_bytes=90112"
         echo "mixed_ub_workspace_buffers=1"
         echo "mixed_ub_double_buffer=false"
+        echo "mixed_ub_fused_threads=1024"
+        echo "mixed_ub_fused_dynamic_ub_bytes=114720"
+        echo "mixed_ub_fused_output_path=simt_direct_gm"
+        echo "mixed_ub_fused_mte3=false"
     else
         echo "kernel_library=${single_kernel_library}"
     fi
@@ -132,6 +137,7 @@ has_exact_symbol() {
 if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
     has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsSparseCopy
     has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUb
+    has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUb
     ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompact
     ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs
     has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsLruCompact

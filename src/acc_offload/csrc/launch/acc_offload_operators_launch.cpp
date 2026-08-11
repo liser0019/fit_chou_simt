@@ -21,6 +21,7 @@
 #include "acc_offload_operators.h"
 
 #ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
+#include "acc_offload_lru_compact_fused_ub.h"
 #include "acc_offload_lru_compact_mixed_ub.h"
 
 namespace {
@@ -28,6 +29,7 @@ enum class LruPlanBackend {
     SIMT_GM,
     MIXED_UB,
     MIXED_UB_PARALLEL,
+    MIXED_UB_FUSED,
 };
 
 int32_t GetLruParallelThreads()
@@ -106,6 +108,13 @@ LruPlanBackend GetLruPlanBackend()
             std::fflush(stderr);
             return LruPlanBackend::MIXED_UB_PARALLEL;
         }
+        if (std::strcmp(value, "mixed_ub_fused") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_FUSED] backend=mixed_ub_fused threads=1024 "
+                "dynamic_ub_bytes=114720 output=direct_gm mte3=false\n");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_FUSED;
+        }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN] unknown MF_LRU_COMPACT_PLAN_IMPL=%s; using simt_gm\n",
             value);
@@ -127,8 +136,12 @@ void LogMixedUbShapeFallbackOnce(LruPlanBackend backend, int64_t numReqs, int64_
     static std::atomic<bool> logged{false};
     bool expected = false;
     if (logged.compare_exchange_strong(expected, true)) {
-        const char *backendName = backend == LruPlanBackend::MIXED_UB_PARALLEL ?
-            "mixed_ub_parallel" : "mixed_ub";
+        const char *backendName = "mixed_ub";
+        if (backend == LruPlanBackend::MIXED_UB_PARALLEL) {
+            backendName = "mixed_ub_parallel";
+        } else if (backend == LruPlanBackend::MIXED_UB_FUSED) {
+            backendName = "mixed_ub_fused";
+        }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN_FALLBACK] %s supports only production shape; "
             "using simt_gm: num_reqs=%lld topk=%lld capacity=%lld max_token=%lld\n",
@@ -150,6 +163,16 @@ void LaunchMixedUbCompact(
     // NEEDS_SERVER_CONFIRMATION: validate GM/cache visibility for the same-
     // stream pure-SIMT -> dav-c310 mixed-vector -> pure-SIMT boundaries.
     for (int64_t row = 0; row < numReqs; ++row) {
+        if (backend == LruPlanBackend::MIXED_UB_FUSED) {
+            // Unlike the two Plan-only mixed backends, this is one device
+            // launch: Reset/Prepare/Plan/Assign/Rebuild share one UB lifetime.
+            OffloadOpsLruCompactFusedMixedUb(
+                reqIds, lastReqIds, topkIndices, stablePrefixLens,
+                slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream);
+            continue;
+        }
         OffloadOpsLruCompactBeforeMixedPlan(
             reqIds, lastReqIds, stablePrefixLens, slotToToken, lruSlots,
             currentSlots, missCount, missTokens, missSlots, row, topk,
