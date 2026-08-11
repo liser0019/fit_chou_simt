@@ -10,7 +10,10 @@ Run explicitly on an A5 machine after installing the package:
         test/python/acc_offload/test_simt_operators_npu.py -v
 """
 
+import hashlib
+import json
 import os
+import statistics
 import time
 import unittest
 
@@ -130,6 +133,47 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     @staticmethod
+    def latency_summary(latencies_ms):
+        """Return stable small-sample percentile fields for server A/B logs."""
+        ordered = sorted(latencies_ms)
+
+        def percentile(percent):
+            index = round((len(ordered) - 1) * percent / 100.0)
+            return ordered[index]
+
+        return {
+            "mean": statistics.fmean(ordered),
+            "min": ordered[0],
+            "p50": percentile(50),
+            "p95": percentile(95),
+            "p99": percentile(99),
+            "max": ordered[-1],
+        }
+
+    @staticmethod
+    def format_latency_summary(summary):
+        return " ".join(
+            f"{name}_submit_sync_ms={summary[name]:.3f}"
+            for name in ("mean", "min", "p50", "p95", "p99", "max")
+        )
+
+    def new_production_partial_hit_state(self):
+        """Production shape with exactly half resident hits and half misses."""
+        state = self.new_production_lru_state()
+        topk = state["topk"]
+        capacity = state["capacity"]
+        half = topk // 2
+        state["last_req_ids"].fill_(20260806)
+        resident = torch.cat(
+            (
+                torch.arange(half, dtype=torch.int32),
+                torch.full((capacity - half,), -1, dtype=torch.int32),
+            )
+        ).view(1, -1).to(self.device)
+        state["slot_to_token"].copy_(resident)
+        return state
+
+    @staticmethod
     def snapshot_external_lru_state(state):
         """Copy every externally visible Compact output after NPU sync."""
         names = (
@@ -142,6 +186,11 @@ class TestA5SimtOperators(unittest.TestCase):
             "miss_slots",
         )
         return {name: state[name].cpu().tolist() for name in names}
+
+    @staticmethod
+    def external_lru_digest(snapshot):
+        payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def test_lru_compact(self):
         num_reqs, topk, capacity, max_token = 1, 3, 4, 128
@@ -215,12 +264,65 @@ class TestA5SimtOperators(unittest.TestCase):
             else:
                 self.assertEqual(snapshot, baseline)
 
+        summary = self.latency_summary(synchronized_latencies_ms)
         print(
             "PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS "
             f"num_reqs={num_reqs} topk={topk} capacity={capacity} "
             f"max_token={max_token} repeats={repeats} "
-            f"mean_submit_sync_ms={sum(synchronized_latencies_ms) / repeats:.3f} "
-            f"max_submit_sync_ms={max(synchronized_latencies_ms):.3f}",
+            f"{self.format_latency_summary(summary)}",
+            flush=True,
+        )
+
+    def test_lru_compact_production_shape_all_hit_performance(self):
+        """Prime outside the timer, then measure the resident steady state."""
+        if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
+            self.skipTest("install simt_lru with the production phased Compact")
+        default_repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
+        repeats = int(os.getenv("MF_A5_SIMT_PERF_REPEATS", str(default_repeats)))
+        state = self.new_production_lru_state()
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()  # Prime call is deliberately not timed.
+
+        latencies = []
+        for _ in range(repeats):
+            started = time.perf_counter()
+            self.assertEqual(self.run_production_lru(state), 0)
+            torch.npu.synchronize()
+            latencies.append((time.perf_counter() - started) * 1000.0)
+            self.assertEqual(state["miss_count"].cpu().tolist(), [0])
+        print(
+            "PRODUCTION_SIMT_LRU_ALL_HIT_PERF_PASS "
+            f"repeats={repeats} "
+            f"{self.format_latency_summary(self.latency_summary(latencies))}",
+            flush=True,
+        )
+
+    def test_lru_compact_production_shape_partial_hit_performance(self):
+        """Measure reproducible 50% hit/50% miss states at production size."""
+        if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
+            self.skipTest("install simt_lru with the production phased Compact")
+        default_repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
+        repeats = int(os.getenv("MF_A5_SIMT_PERF_REPEATS", str(default_repeats)))
+        expected_misses = 1024
+        latencies = []
+        baseline = None
+        for _ in range(repeats):
+            # State construction is outside the timed submit+sync interval.
+            state = self.new_production_partial_hit_state()
+            started = time.perf_counter()
+            self.assertEqual(self.run_production_lru(state), 0)
+            torch.npu.synchronize()
+            latencies.append((time.perf_counter() - started) * 1000.0)
+            snapshot = self.snapshot_external_lru_state(state)
+            self.assertEqual(snapshot["miss_count"], [expected_misses])
+            if baseline is None:
+                baseline = snapshot
+            else:
+                self.assertEqual(snapshot, baseline)
+        print(
+            "PRODUCTION_SIMT_LRU_PARTIAL_HIT_PERF_PASS "
+            f"repeats={repeats} hits=1024 misses=1024 "
+            f"{self.format_latency_summary(self.latency_summary(latencies))}",
             flush=True,
         )
 
@@ -255,6 +357,48 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(second["miss_count"], [0])
         self.assertEqual(second["miss_tokens"], [[-1] * topk])
         self.assertEqual(second["miss_slots"], [[-1] * topk])
+
+    def test_lru_compact_production_shape_reset_fast_path_matrix(self):
+        """Production-gated reset case with duplicate and invalid Top-K."""
+        if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
+            self.skipTest("install simt_lru with the production phased Compact")
+        state = self.new_production_lru_state()
+        topk_values = [4, 4, -1, 4096, 8] + list(range(100, 2143))
+        self.assertEqual(len(topk_values), state["topk"])
+        state["topk_indices"].copy_(self.npu_tensor([topk_values], torch.int32))
+
+        valid = [token for token in topk_values if 0 <= token < state["max_token"]]
+        assign_count = len(valid)
+        expected_current = []
+        rank = 0
+        for token in topk_values:
+            if 0 <= token < state["max_token"]:
+                expected_current.append(rank)
+                rank += 1
+            else:
+                expected_current.append(-1)
+        expected_slot_to_token = valid + [-1] * (state["capacity"] - assign_count)
+        expected_lru = (
+            list(range(assign_count, state["capacity"]))
+            + list(range(assign_count))
+        )
+
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()
+        actual = self.snapshot_external_lru_state(state)
+        self.assertEqual(actual["last_req_ids"], [20260806])
+        self.assertEqual(actual["current_slots"], [expected_current])
+        self.assertEqual(actual["miss_count"], [assign_count])
+        self.assertEqual(actual["miss_tokens"], [valid + [-1] * (state["topk"] - assign_count)])
+        self.assertEqual(actual["miss_slots"], [list(range(assign_count)) + [-1] * (state["topk"] - assign_count)])
+        self.assertEqual(actual["slot_to_token"], [expected_slot_to_token])
+        self.assertEqual(actual["lru_slots"], [expected_lru])
+        self.assertEqual(state["epochs"][0].cpu().item(), -2)
+        print(
+            "PRODUCTION_SIMT_LRU_RESET_FAST_PATH_MATRIX_PASS "
+            f"external_state_sha256={self.external_lru_digest(actual)}",
+            flush=True,
+        )
 
     def test_lru_compact_production_shape_semantic_matrix(self):
         """Exercise mixed backends without falling through their shape gate."""
@@ -353,6 +497,11 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(actual["miss_tokens"], [expected_miss_tokens])
         self.assertEqual(actual["miss_slots"], [expected_miss_slots])
         self.assertEqual(state["epochs"][0].cpu().item(), -2)
+        print(
+            "PRODUCTION_SIMT_LRU_SEMANTIC_MATRIX_PASS "
+            f"external_state_sha256={self.external_lru_digest(actual)}",
+            flush=True,
+        )
 
     def test_lru_compact_duplicate_compat_semantics(self):
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":

@@ -225,6 +225,97 @@ def tiled_parallel_lru_compact_model(
     }
 
 
+def fused_v2_reset_fast_path_model(topk, req_id, capacity, max_token):
+    """Reference for the V2 new-request identity-LRU specialization."""
+    current_slots = [-1] * len(topk)
+    miss_tokens = [-1] * len(topk)
+    miss_slots = [-1] * len(topk)
+    slot_to_token = [-1] * capacity
+    valid_positions = [
+        pos for pos, token in enumerate(topk) if 0 <= token < max_token
+    ]
+    assign_count = min(len(valid_positions), capacity)
+    for rank, pos in enumerate(valid_positions[:assign_count]):
+        token = topk[pos]
+        current_slots[pos] = rank
+        miss_tokens[rank] = token
+        miss_slots[rank] = rank
+        slot_to_token[rank] = token
+    lru_slots = list(range(assign_count, capacity)) + list(range(assign_count))
+    return {
+        "last_req_id": req_id,
+        "current_slots": current_slots,
+        "miss_count": assign_count,
+        "miss_tokens": miss_tokens[:assign_count],
+        "miss_slots": miss_slots[:assign_count],
+        "slot_to_token": slot_to_token,
+        "lru_slots": lru_slots,
+    }
+
+
+def warp_pair_prefix_model(evict_flags, hit_flags, warp_size=32):
+    """Model the V2 warp-local inclusive ranks and warp-count prefix."""
+    assert len(evict_flags) == len(hit_flags)
+    assert len(evict_flags) % warp_size == 0
+    evict_result = []
+    hit_result = []
+    evict_base = 0
+    hit_base = 0
+    for start in range(0, len(evict_flags), warp_size):
+        local_evict = 0
+        local_hit = 0
+        for lane in range(warp_size):
+            local_evict += evict_flags[start + lane]
+            local_hit += hit_flags[start + lane]
+            evict_result.append(evict_base + local_evict)
+            hit_result.append(hit_base + local_hit)
+        evict_base += local_evict
+        hit_base += local_hit
+    return evict_result, hit_result
+
+
+def test_fused_v2_reset_fast_path_preserves_duplicate_and_invalid_semantics():
+    rng = random.Random(20260811)
+    cases = [
+        [4, 4, -1, 8, 4096, 4],
+        [-1, 4096, 4097, -2],
+        list(range(32)),
+    ]
+    cases.extend(
+        [rng.randrange(-2, 66) for _ in range(64)] for _ in range(20)
+    )
+    for topk in cases:
+        capacity = max(1, len(topk) + 3)
+        max_token = 64
+        expected = lru_compact(
+            topk.copy(), 19, -1, max_token,
+            [-1] * capacity, list(range(capacity)), max_token,
+        )
+        actual = fused_v2_reset_fast_path_model(
+            topk.copy(), 19, capacity, max_token
+        )
+        assert actual == expected
+
+
+def test_fused_v2_warp_prefix_matches_stable_inclusive_scan():
+    rng = random.Random(20260811)
+    for _ in range(50):
+        evict = [rng.randrange(2) for _ in range(1024)]
+        hit = [rng.randrange(2) for _ in range(1024)]
+        evict_result, hit_result = warp_pair_prefix_model(evict, hit)
+        expected_evict = []
+        expected_hit = []
+        evict_total = 0
+        hit_total = 0
+        for evict_flag, hit_flag in zip(evict, hit):
+            evict_total += evict_flag
+            hit_total += hit_flag
+            expected_evict.append(evict_total)
+            expected_hit.append(hit_total)
+        assert evict_result == expected_evict
+        assert hit_result == expected_hit
+
+
 def compute_addrs(miss_count, miss_tokens, miss_slots, block_table, block_size, token_size_k, token_size_v,
                   gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, capacity):
     """Reference for the packed [all K][all V] descriptor layout."""
@@ -774,6 +865,65 @@ def test_fused_mixed_ub_source_contract():
     assert "continue;" in fused_dispatch
 
 
+def test_fused_mixed_ub_v2_source_contract():
+    """V2 localizes workspace, specializes reset, and isolates warp scan."""
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    fused = (
+        operators / "acc_offload_lru_compact_fused_ub_v2.cpp"
+    ).read_text(encoding="utf-8")
+    header = (
+        operators / "acc_offload_lru_compact_fused_ub_v2.h"
+    ).read_text(encoding="utf-8")
+    host = (
+        repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp"
+    ).read_text(encoding="utf-8")
+
+    assert "FUSED_V2_DYNAMIC_UB_BYTES == 114720U" in fused
+    assert "LRU_FUSED_V2_GM_INPUT_BYTES == 40960U" in fused
+    assert "LRU_FUSED_V2_GM_OUTPUT_BYTES == 57360U" in fused
+    assert "extern __ubuf__ int32_t workspace[]" in fused
+    assert fused.count("CopyGmToUb(") == 4  # declaration plus three calls
+    copy_section = fused.split(
+        "// V1 copied seven arrays (88 KiB).", maxsplit=1
+    )[1].split("HardEvent::MTE2_V", maxsplit=1)[0]
+    for offset in ("TOPK_OFFSET", "SLOT_TO_TOKEN_OFFSET", "LRU_SLOTS_OFFSET"):
+        assert f"workspace + {offset}" in copy_section
+    for offset in (
+        "CURRENT_SLOTS_OFFSET", "MISS_TOKENS_OFFSET", "TOKEN_MARK_OFFSET",
+        "TOKEN_POS_OFFSET",
+    ):
+        assert f"workspace + {offset}" not in copy_section
+    assert "(void)tokenMarkWorkspace;" in fused
+    assert "(void)tokenPosWorkspace;" in fused
+    assert "*epochOut = LRU_FUSED_V2_EPOCH;" in fused
+    assert "FusedV2ResetFastPath" in fused
+    assert "rank < static_cast<int32_t>(LRU_FUSED_V2_CAPACITY)" in fused
+    assert "lruSlots[output] = static_cast<int32_t>(output) < remainingCount" in fused
+    assert "FusedV2NormalPlan" in fused
+    assert "for (uint32_t pos = 0; pos < LRU_FUSED_V2_TOPK; ++pos)" in fused
+    assert "isLastMatchingHitInTile" in fused
+    assert "HillisSteeleScanPair1024" in fused
+    assert "WarpScanPair1024" in fused
+    assert '#include "simt_api/device_warp_functions.h"' in fused
+    assert "asc_shfl_up(" in fused
+    assert "LRU_FUSED_V2_WARP_SIZE = 32" in fused
+    assert "LRU_FUSED_V2_WARP_COUNT == 32U" in fused
+    assert "HardEvent::V_MTE3" not in fused
+    assert "atomic" not in fused.lower()
+    assert "__popc" not in fused
+    assert "asc_ballot" not in fused
+    assert "OffloadOpsLruCompactFusedMixedUbV2(" in header
+    assert "OffloadOpsLruCompactFusedMixedUbV2Warp(" in header
+    assert '#include "acc_offload_lru_compact_fused_ub_v2.h"' in host
+    for backend in ("mixed_ub_fused_v2", "mixed_ub_fused_v2_warp"):
+        assert f'std::strcmp(value, "{backend}")' in host
+    assert "scan=hillis_steele" in host
+    assert "scan=warp_prefix warp_size=32 warp_count=32" in host
+    assert "OffloadOpsLruCompactFusedMixedUbV2(" in host
+    assert "OffloadOpsLruCompactFusedMixedUbV2Warp(" in host
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -809,6 +959,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"' in install
     assert 'mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"' in install
     assert 'fused_plan_source="acc_offload_lru_compact_fused_ub.cpp"' in install
+    assert 'fused_plan_v2_source="acc_offload_lru_compact_fused_ub_v2.cpp"' in install
     assert "OffloadOpsLruCompactPlanMixedUb" in install
     assert "OffloadOpsLruCompactPlanMixedUbParallel" in install
     assert "OffloadOpsLruCompactBeforeMixedPlan" in install
@@ -821,7 +972,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_mte3=false"' in install
     assert (
         'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,'
-        'mixed_ub_fused"' in install
+        'mixed_ub_fused,mixed_ub_fused_v2,mixed_ub_fused_v2_warp"' in install
     )
     assert 'echo "mixed_ub_parallel_payload_bytes=90112"' in install
     assert 'echo "mixed_ub_parallel_supported_threads=64,128,256,512,1024"' in install
@@ -844,6 +995,17 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_fused_launches_per_row=1"' in install
     assert 'echo "mixed_ub_fused_output_path=simt_direct_gm"' in install
     assert 'echo "mixed_ub_fused_mte3=false"' in install
+    assert 'echo "mixed_ub_fused_v2_input_bytes=40960"' in install
+    assert 'echo "mixed_ub_fused_v2_output_bytes=57360"' in install
+    assert 'echo "mixed_ub_fused_v2_workspace_external=false"' in install
+    assert 'echo "mixed_ub_fused_v2_epoch_compat=fixed_minus_two"' in install
+    assert 'echo "mixed_ub_fused_v2_reset_fast_path=true"' in install
+    assert 'echo "mixed_ub_fused_v2_scan=hillis_steele"' in install
+    assert 'echo "mixed_ub_fused_v2_warp_size=32"' in install
+    assert 'echo "mixed_ub_fused_v2_warp_count=32"' in install
+    assert 'echo "mixed_ub_fused_v2_warp_scan=warp_prefix"' in install
+    assert "OffloadOpsLruCompactFusedMixedUbV2" in install
+    assert "OffloadOpsLruCompactFusedMixedUbV2Warp" in install
     assert "OffloadOpsLruCompactFusedMixedUb" in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
@@ -872,6 +1034,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS" in npu_test
     assert "MF_A5_SIMT_REPEATS" in npu_test
     assert "test_lru_compact_production_shape_semantic_matrix" in npu_test
+    assert "test_lru_compact_production_shape_reset_fast_path_matrix" in npu_test
+    assert "PRODUCTION_SIMT_LRU_RESET_FAST_PATH_MATRIX_PASS" in npu_test
+    assert "PRODUCTION_SIMT_LRU_SEMANTIC_MATRIX_PASS" in npu_test
+    assert "external_state_sha256=" in npu_test
+    assert "test_lru_compact_production_shape_all_hit_performance" in npu_test
+    assert "test_lru_compact_production_shape_partial_hit_performance" in npu_test
+    for percentile in ("mean", "min", "p50", "p95", "p99", "max"):
+        assert f'"{percentile}"' in npu_test
     assert "Later old-LRU duplicate must win" in npu_test
     for external_state in (
         "last_req_ids",
@@ -901,10 +1071,13 @@ if __name__ == "__main__":
     test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
     test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates()
     test_parallel_thread_sweep_preserves_cross_tile_semantics()
+    test_fused_v2_reset_fast_path_preserves_duplicate_and_invalid_semantics()
+    test_fused_v2_warp_prefix_matches_stable_inclusive_scan()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
     test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
     test_production_shape_oracle_is_linear_and_deterministic()
     test_production_simt_source_contract()
     test_mixed_ub_plan_source_contract()
     test_fused_mixed_ub_source_contract()
+    test_fused_mixed_ub_v2_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

@@ -134,9 +134,40 @@ Before/Plan/After launch sequence. The existing Plan scan, thread-zero Top-K
 first-occurrence build, and duplicate-resident last-wins rule are unchanged.
 MTE3, atomics, warp scans, and fast paths remain outside V1.
 
-The fused source, its 114720-byte dynamic UB allocation, its larger
-`asc_vf_call` parameter list, and final direct-GM visibility are all
-`NEEDS_SERVER_CONFIRMATION`.
+Fused V1 has passed A5 production, all-miss-to-all-hit, semantic-matrix, and
+1000-repeat tests. Its measured fresh-state mean submit+synchronize latency is
+0.244 ms; retain it as the rollback and differential golden.
+
+## Fused V2 candidates
+
+`mixed_ub_fused_v2` retains V1's offsets, 114720-byte dynamic UB, 1024 lanes,
+Hillis-Steele scan, and direct-GM publication. It removes the overwritten
+`current_slots/miss_tokens` MTE2 inputs and makes `token_mark/token_pos`
+invocation-local UB workspace. Large-array input is therefore 40960 bytes:
+
+```text
+topk_indices       8192
+slot_to_token     16384
+lru_slots         16384
+total             40960
+```
+
+Final direct-GM publication is 57360 bytes including scalar state. On a new
+request, V2 stably ranks every valid Top-K position (duplicates are independent
+misses), assigns slot equal to rank, and produces
+`[assign_count..4095] + [0..assign_count-1]` as the final LRU.
+
+`mixed_ub_fused_v2_warp` changes only the scan primitive: 32-lane
+`asc_shfl_up` prefixes feed a prefix over 32 warp totals. Each stable pair scan
+uses three full-block barriers instead of the Hillis helper's eleven.
+
+Both V2 backends are `NEEDS_SERVER_CONFIRMATION` for Bisheng compilation and
+A5 execution. V1 is not changed by these candidates.
+
+The NPU suite prints `external_state_sha256` for the production semantic and
+reset-fast-path matrices. Since the selector is cached, compare those hashes
+from the three separate-process logs; V1, V2, and V2-warp must match for the
+same matrix.
 
 ## 1. Build and install `simt_lru`
 
@@ -207,6 +238,22 @@ mixed_ub_fused_stages=reset,prepare,plan,assign,rebuild
 mixed_ub_fused_launches_per_row=1
 mixed_ub_fused_output_path=simt_direct_gm
 mixed_ub_fused_mte3=false
+mixed_ub_fused_v2_threads=1024
+mixed_ub_fused_v2_dynamic_ub_bytes=114720
+mixed_ub_fused_v2_input_bytes=40960
+mixed_ub_fused_v2_output_bytes=57360
+mixed_ub_fused_v2_workspace_external=false
+mixed_ub_fused_v2_epoch_compat=fixed_minus_two
+mixed_ub_fused_v2_reset_fast_path=true
+mixed_ub_fused_v2_scan=hillis_steele
+mixed_ub_fused_v2_output_path=simt_direct_gm
+mixed_ub_fused_v2_mte3=false
+mixed_ub_fused_v2_warp_threads=1024
+mixed_ub_fused_v2_warp_dynamic_ub_bytes=114720
+mixed_ub_fused_v2_warp_size=32
+mixed_ub_fused_v2_warp_count=32
+mixed_ub_fused_v2_warp_scan=warp_prefix
+mixed_ub_fused_v2_warp_block_barriers_per_scan=3
 ```
 
 All mixed Plan/fused symbols must exist only in the dav-c310 library.
@@ -241,7 +288,35 @@ MF_RUN_A5_SIMT_STRESS=1 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub_fused.log
+
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SIMT_STRESS=1 \
+MF_A5_SIMT_PERF_REPEATS=100 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2 \
+python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_fused_v2.log
+
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SIMT_STRESS=1 \
+MF_A5_SIMT_PERF_REPEATS=100 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2_warp \
+python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_fused_v2_warp.log
 ```
+
+Compare the differential fingerprints and the three workload summaries:
+
+```bash
+grep -h 'external_state_sha256=' \
+  /workspace/logs/lru_plan_mixed_ub_fused*.log
+
+grep -h 'PRODUCTION_SIMT_LRU_.*_PERF_PASS\|FRESH_DETERMINISM_PASS' \
+  /workspace/logs/lru_plan_mixed_ub_fused*.log
+```
+
+Each performance line reports mean/min/p50/p95/p99/max. Fresh measures the
+new-request path; all-hit is primed outside the timer; partial-hit reconstructs
+an equivalent 1024-hit/1024-miss state before every timed invocation.
 
 For `1/2048/4096/4096`, either mixed mode must not print
 `SIMT_LRU_PLAN_FALLBACK`. Compare every public state tensor, including fresh
@@ -310,6 +385,10 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
 
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused
+
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2
+
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2_warp
 ```
 
 Keep SparseCopy on AIV/DataCopyPad. Do not use `simt_all` for registered Host
