@@ -33,7 +33,18 @@ enum class LruPlanBackend {
     MIXED_UB_FUSED,
     MIXED_UB_FUSED_V2,
     MIXED_UB_FUSED_V2_WARP,
+    MIXED_UB_FUSED_V3,
+    MIXED_UB_FUSED_V3_MTE3,
 };
+
+uint32_t GetLruV3ProfileEnabled()
+{
+    static const uint32_t enabled = []() {
+        const char *value = std::getenv("MF_LRU_COMPACT_V3_PROFILE");
+        return value != nullptr && std::strcmp(value, "1") == 0 ? 1U : 0U;
+    }();
+    return enabled;
+}
 
 int32_t GetLruParallelThreads()
 {
@@ -137,6 +148,28 @@ LruPlanBackend GetLruPlanBackend()
             std::fflush(stderr);
             return LruPlanBackend::MIXED_UB_FUSED_V2_WARP;
         }
+        if (std::strcmp(value, "mixed_ub_fused_v3") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_FUSED_V3] backend=mixed_ub_fused_v3 "
+                "threads=1024 dynamic_ub_bytes=114720 gm_input_bytes=40960 "
+                "topk_map=ub_atomic_min resident_owner=ub_atomic_max "
+                "all_hit_fast_path=true scan=warp_prefix "
+                "output=direct_gm mte3=false profile_stages=%s\n",
+                GetLruV3ProfileEnabled() != 0 ? "true" : "false");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_FUSED_V3;
+        }
+        if (std::strcmp(value, "mixed_ub_fused_v3_mte3") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_FUSED_V3] backend=mixed_ub_fused_v3_mte3 "
+                "threads=1024 dynamic_ub_bytes=172064 gm_input_bytes=40960 "
+                "topk_map=ub_atomic_min resident_owner=ub_atomic_max "
+                "all_hit_fast_path=true scan=warp_prefix "
+                "output=simd_staging_mte3 mte3=true profile_stages=%s\n",
+                GetLruV3ProfileEnabled() != 0 ? "true" : "false");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_FUSED_V3_MTE3;
+        }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN] unknown MF_LRU_COMPACT_PLAN_IMPL=%s; using simt_gm\n",
             value);
@@ -167,6 +200,10 @@ void LogMixedUbShapeFallbackOnce(LruPlanBackend backend, int64_t numReqs, int64_
             backendName = "mixed_ub_fused_v2";
         } else if (backend == LruPlanBackend::MIXED_UB_FUSED_V2_WARP) {
             backendName = "mixed_ub_fused_v2_warp";
+        } else if (backend == LruPlanBackend::MIXED_UB_FUSED_V3) {
+            backendName = "mixed_ub_fused_v3";
+        } else if (backend == LruPlanBackend::MIXED_UB_FUSED_V3_MTE3) {
+            backendName = "mixed_ub_fused_v3_mte3";
         }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN_FALLBACK] %s supports only production shape; "
@@ -213,6 +250,24 @@ void LaunchMixedUbCompact(
                 slotToToken, lruSlots, currentSlots, missCount, missTokens,
                 missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
                 row, topk, capacity, maxToken, stream);
+            continue;
+        }
+        if (backend == LruPlanBackend::MIXED_UB_FUSED_V3) {
+            OffloadOpsLruCompactFusedMixedUbV3(
+                reqIds, lastReqIds, topkIndices, stablePrefixLens,
+                slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream,
+                GetLruV3ProfileEnabled());
+            continue;
+        }
+        if (backend == LruPlanBackend::MIXED_UB_FUSED_V3_MTE3) {
+            OffloadOpsLruCompactFusedMixedUbV3Mte3(
+                reqIds, lastReqIds, topkIndices, stablePrefixLens,
+                slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream,
+                GetLruV3ProfileEnabled());
             continue;
         }
         OffloadOpsLruCompactBeforeMixedPlan(

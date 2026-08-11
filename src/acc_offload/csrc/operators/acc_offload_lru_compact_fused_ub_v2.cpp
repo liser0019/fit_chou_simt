@@ -7,13 +7,21 @@
  * fast path.  Two VF entries share the same business logic: the conservative
  * backend retains the validated Hillis-Steele scan, while the warp backend
  * replaces only that scan with 32-lane shuffle prefixes.
+ *
+ * V3 is appended without changing either golden V2 entry. It replaces serial
+ * first-position and quadratic resident-owner work with deterministic UB
+ * atomics, adds an all-hit continuation, and isolates a SIMD-staged MTE3
+ * publication experiment behind its own exported backend.
  */
 
 #include <cstdint>
 
 #include "kernel_operator.h"
+#include "c_api/asc_simd.h"
 #include "simt_api/asc_simt.h"
+#include "simt_api/device_atomic_functions.h"
 #include "simt_api/device_warp_functions.h"
+#include "utils/debug/asc_time.h"
 
 namespace {
 
@@ -79,6 +87,7 @@ constexpr uint32_t CONTROL_HIT_COUNT = 2;
 constexpr uint32_t CONTROL_MISS_COUNT = 3;
 constexpr uint32_t CONTROL_RESET_ROW = 4;
 constexpr uint32_t CONTROL_STABLE_PREFIX = 5;
+constexpr uint32_t CONTROL_HAS_MISS = 6;
 constexpr uint32_t CONTROL_ELEMENTS_ALIGNED = 8;
 
 constexpr uint32_t SCAN_EVICT_RESULT_OFFSET = SCAN_EVICT_A_OFFSET;
@@ -87,6 +96,25 @@ constexpr uint32_t FUSED_V2_DYNAMIC_UB_ELEMENTS =
     SCAN_CONTROL_OFFSET + CONTROL_ELEMENTS_ALIGNED;
 constexpr uint32_t FUSED_V2_DYNAMIC_UB_BYTES =
     FUSED_V2_DYNAMIC_UB_ELEMENTS * sizeof(int32_t);
+
+// V3 direct-GM keeps the exact V2 layout.  The publication experiment adds a
+// disjoint SIMD-produced staging tail so MTE3 never consumes a buffer whose
+// last producer was SIMT.
+constexpr uint32_t V3_STAGE_SLOT_TO_TOKEN_OFFSET =
+    FUSED_V2_DYNAMIC_UB_ELEMENTS;
+constexpr uint32_t V3_STAGE_LRU_SLOTS_OFFSET =
+    V3_STAGE_SLOT_TO_TOKEN_OFFSET + LRU_FUSED_V2_CAPACITY;
+constexpr uint32_t V3_STAGE_CURRENT_SLOTS_OFFSET =
+    V3_STAGE_LRU_SLOTS_OFFSET + LRU_FUSED_V2_CAPACITY;
+constexpr uint32_t V3_STAGE_MISS_TOKENS_OFFSET =
+    V3_STAGE_CURRENT_SLOTS_OFFSET + LRU_FUSED_V2_TOPK;
+constexpr uint32_t V3_STAGE_MISS_SLOTS_OFFSET =
+    V3_STAGE_MISS_TOKENS_OFFSET + LRU_FUSED_V2_TOPK;
+constexpr uint32_t FUSED_V3_MTE3_DYNAMIC_UB_ELEMENTS =
+    V3_STAGE_MISS_SLOTS_OFFSET + LRU_FUSED_V2_TOPK;
+constexpr uint32_t FUSED_V3_MTE3_DYNAMIC_UB_BYTES =
+    FUSED_V3_MTE3_DYNAMIC_UB_ELEMENTS * sizeof(int32_t);
+constexpr uint32_t V3_PROFILE_STAMPS = 8;
 
 static_assert(LRU_FUSED_V2_WARP_COUNT == 32U,
               "1024 lanes must form 32 A5 warps");
@@ -102,6 +130,10 @@ static_assert(LRU_FUSED_V2_GM_INPUT_BYTES == 40960U,
               "V2 large-array input must be exactly 40 KiB");
 static_assert(LRU_FUSED_V2_GM_OUTPUT_BYTES == 57360U,
               "V2 external publication size changed unexpectedly");
+static_assert(FUSED_V3_MTE3_DYNAMIC_UB_BYTES == 172064U,
+              "V3 MTE3 staging allocation changed unexpectedly");
+static_assert(FUSED_V3_MTE3_DYNAMIC_UB_BYTES < 216U * 1024U,
+              "V3 must retain the minimum 32 KiB SIMT data cache");
 
 __simt_callee__ __aicore__ inline void HillisSteeleScanPair1024(
     __ubuf__ int32_t *evictA, __ubuf__ int32_t *evictB,
@@ -590,6 +622,296 @@ LruCompactFusedV2WarpVf(
         missSlotsOut, epochOut);
 }
 
+__simt_callee__ __aicore__ inline void RecordV3Stage(
+    __gm__ uint64_t *profileOut, uint32_t profileEnabled, uint32_t stage)
+{
+    if (profileEnabled != 0 && threadIdx.x == 0 &&
+        stage < V3_PROFILE_STAMPS) {
+        profileOut[stage] = clock();
+    }
+}
+
+// Reduce a per-thread predicate to one block-wide value without a full 1024
+// lane prefix.  Five warp shuffles plus two block barriers are sufficient.
+__simt_callee__ __aicore__ inline int32_t BlockAny1024(
+    __ubuf__ int32_t *workspace, int32_t predicate, uint32_t thread)
+{
+    uint32_t lane = thread & (LRU_FUSED_V2_WARP_SIZE - 1U);
+    uint32_t warp = thread / LRU_FUSED_V2_WARP_SIZE;
+    int32_t any = predicate;
+    for (uint32_t offset = 1; offset < LRU_FUSED_V2_WARP_SIZE;
+         offset <<= 1) {
+        int32_t prior = asc_shfl_up(any, offset, LRU_FUSED_V2_WARP_SIZE);
+        if (lane >= offset && prior != 0) {
+            any = 1;
+        }
+    }
+    __ubuf__ int32_t *warpAny = workspace + SCAN_EVICT_A_OFFSET;
+    __ubuf__ int32_t *control = workspace + SCAN_CONTROL_OFFSET;
+    if (lane == LRU_FUSED_V2_WARP_SIZE - 1U) {
+        warpAny[warp] = any;
+    }
+    asc_syncthreads();
+    if (warp == 0) {
+        int32_t blockAny = warpAny[lane];
+        for (uint32_t offset = 1; offset < LRU_FUSED_V2_WARP_COUNT;
+             offset <<= 1) {
+            int32_t prior =
+                asc_shfl_up(blockAny, offset, LRU_FUSED_V2_WARP_SIZE);
+            if (lane >= offset && prior != 0) {
+                blockAny = 1;
+            }
+        }
+        if (lane == LRU_FUSED_V2_WARP_SIZE - 1U) {
+            control[CONTROL_HAS_MISS] = blockAny;
+        }
+    }
+    asc_syncthreads();
+    return control[CONTROL_HAS_MISS];
+}
+
+// V3 replaces two serial/quadratic ownership operations with associative UB
+// atomics. atomicMin is exactly Top-K first occurrence; atomicMax is exactly
+// old-LRU global last-wins. Neither result depends on lane scheduling.
+__simt_callee__ __aicore__ inline void FusedV3NormalPlan(
+    __ubuf__ int32_t *workspace, __gm__ uint64_t *profileOut,
+    uint32_t profileEnabled)
+{
+    uint32_t thread = static_cast<uint32_t>(threadIdx.x);
+    __ubuf__ int32_t *topkIndices = workspace + TOPK_OFFSET;
+    __ubuf__ int32_t *slotToToken = workspace + SLOT_TO_TOKEN_OFFSET;
+    __ubuf__ int32_t *lruSlots = workspace + LRU_SLOTS_OFFSET;
+    __ubuf__ int32_t *currentSlots = workspace + CURRENT_SLOTS_OFFSET;
+    __ubuf__ int32_t *missTokens = workspace + MISS_TOKENS_OFFSET;
+    __ubuf__ int32_t *tokenMark = workspace + TOKEN_MARK_OFFSET;
+    __ubuf__ int32_t *tokenPos = workspace + TOKEN_POS_OFFSET;
+    __ubuf__ int32_t *scanEvictResult =
+        workspace + SCAN_EVICT_RESULT_OFFSET;
+    __ubuf__ int32_t *scanHitResult = workspace + SCAN_HIT_RESULT_OFFSET;
+    __ubuf__ int32_t *control = workspace + SCAN_CONTROL_OFFSET;
+
+    for (uint32_t token = thread; token < LRU_FUSED_V2_MAX_TOKEN;
+         token += LRU_FUSED_V2_THREADS) {
+        tokenMark[token] = LRU_INVALID_TOKEN;
+        tokenPos[token] = static_cast<int32_t>(LRU_FUSED_V2_TOPK);
+    }
+    asc_syncthreads();
+
+    for (uint32_t pos = thread; pos < LRU_FUSED_V2_TOPK;
+         pos += LRU_FUSED_V2_THREADS) {
+        int32_t token = topkIndices[pos];
+        if (token >= 0 &&
+            token < static_cast<int32_t>(LRU_FUSED_V2_MAX_TOKEN)) {
+            asc_atomic_min(tokenPos + token, static_cast<int32_t>(pos));
+        }
+    }
+    asc_syncthreads();
+    RecordV3Stage(profileOut, profileEnabled, 2);
+
+    // Encode all old-LRU entries and concurrently elect the greatest global
+    // old-LRU order for every resident token. This removes V2's O(tile^2)
+    // later-lane search, which is largest in the all-hit workload.
+    for (uint32_t order = thread; order < LRU_FUSED_V2_CAPACITY;
+         order += LRU_FUSED_V2_THREADS) {
+        int32_t slot = lruSlots[order];
+        int32_t encoded = LRU_INVALID_TOKEN;
+        if (slot >= 0 && slot < static_cast<int32_t>(LRU_FUSED_V2_CAPACITY)) {
+            int32_t token = slotToToken[slot];
+            if (token >= 0 &&
+                token < static_cast<int32_t>(LRU_FUSED_V2_MAX_TOKEN) &&
+                tokenPos[token] < static_cast<int32_t>(LRU_FUSED_V2_TOPK)) {
+                encoded = -slot - 2;
+                asc_atomic_max(tokenMark + token,
+                               static_cast<int32_t>(order));
+            } else {
+                encoded = slot;
+            }
+        }
+        lruSlots[order] = encoded;
+    }
+    asc_syncthreads();
+
+    for (uint32_t order = thread; order < LRU_FUSED_V2_CAPACITY;
+         order += LRU_FUSED_V2_THREADS) {
+        int32_t encoded = lruSlots[order];
+        if (encoded <= -2) {
+            int32_t slot = -encoded - 2;
+            int32_t token = slotToToken[slot];
+            if (tokenMark[token] == static_cast<int32_t>(order)) {
+                currentSlots[tokenPos[token]] = slot;
+            }
+        }
+    }
+    asc_syncthreads();
+    RecordV3Stage(profileOut, profileEnabled, 3);
+
+    int32_t evictBase = 0;
+    int32_t hitBase = 0;
+    for (uint32_t tile = 0; tile < LRU_FUSED_V2_CAPACITY;
+         tile += LRU_FUSED_V2_THREADS) {
+        uint32_t order = tile + thread;
+        int32_t encoded = lruSlots[order];
+        int32_t evictFlag = encoded >= 0 &&
+            encoded < static_cast<int32_t>(LRU_FUSED_V2_CAPACITY);
+        int32_t hitFlag = encoded <= -2;
+        StableScanPair1024<true>(workspace, evictFlag, hitFlag, thread);
+        int32_t evictRank = scanEvictResult[thread] - evictFlag;
+        int32_t hitRank = scanHitResult[thread] - hitFlag;
+        if (evictFlag != 0) {
+            tokenMark[evictBase + evictRank] = encoded;
+        }
+        if (hitFlag != 0) {
+            int32_t output = static_cast<int32_t>(LRU_FUSED_V2_MAX_TOKEN) -
+                             1 - hitBase - hitRank;
+            tokenMark[output] = -encoded - 2;
+        }
+        evictBase += scanEvictResult[LRU_FUSED_V2_THREADS - 1];
+        hitBase += scanHitResult[LRU_FUSED_V2_THREADS - 1];
+        asc_syncthreads();
+    }
+    RecordV3Stage(profileOut, profileEnabled, 4);
+
+    int32_t localHasMiss = 0;
+    for (uint32_t pos = thread; pos < LRU_FUSED_V2_TOPK;
+         pos += LRU_FUSED_V2_THREADS) {
+        int32_t token = topkIndices[pos];
+        if (token >= 0 &&
+            token < static_cast<int32_t>(LRU_FUSED_V2_MAX_TOKEN) &&
+            currentSlots[pos] < 0) {
+            localHasMiss = 1;
+        }
+    }
+    int32_t hasMiss = BlockAny1024(workspace, localHasMiss, thread);
+
+    int32_t missBase = 0;
+    if (hasMiss != 0) {
+        for (uint32_t tile = 0; tile < LRU_FUSED_V2_TOPK;
+             tile += LRU_FUSED_V2_THREADS) {
+            uint32_t pos = tile + thread;
+            int32_t token = topkIndices[pos];
+            int32_t missFlag = token >= 0 &&
+                token < static_cast<int32_t>(LRU_FUSED_V2_MAX_TOKEN) &&
+                currentSlots[pos] < 0;
+            StableScanPair1024<true>(workspace, missFlag, 0, thread);
+            int32_t missRank = scanEvictResult[thread] - missFlag;
+            if (missFlag != 0) {
+                int32_t output = missBase + missRank;
+                missTokens[output] = token;
+                tokenPos[output] = static_cast<int32_t>(pos);
+            }
+            missBase += scanEvictResult[LRU_FUSED_V2_THREADS - 1];
+            asc_syncthreads();
+        }
+    }
+
+    if (thread == 0) {
+        control[CONTROL_EVICTABLE_COUNT] = evictBase;
+        control[CONTROL_HIT_COUNT] = hitBase;
+        control[CONTROL_MISS_COUNT] = missBase < evictBase ?
+            missBase : evictBase;
+        tokenPos[LRU_FUSED_V2_MAX_TOKEN - 2] = evictBase;
+        tokenPos[LRU_FUSED_V2_MAX_TOKEN - 1] = hitBase;
+    }
+    asc_syncthreads();
+    RecordV3Stage(profileOut, profileEnabled, 5);
+}
+
+__simt_callee__ __aicore__ inline void PublishFusedV3ScalarsDirectGm(
+    __ubuf__ int32_t *workspace, __gm__ int64_t *reqId,
+    __gm__ int64_t *lastReqIdOut, __gm__ int32_t *missCountOut,
+    __gm__ int32_t *epochOut)
+{
+    if (threadIdx.x == 0) {
+        __ubuf__ int32_t *control = workspace + SCAN_CONTROL_OFFSET;
+        *lastReqIdOut = *reqId;
+        *missCountOut = control[CONTROL_MISS_COUNT];
+        *epochOut = LRU_FUSED_V2_EPOCH;
+    }
+}
+
+template <bool DIRECT_GM>
+__simt_callee__ __aicore__ inline void LruCompactFusedV3Body(
+    __ubuf__ int32_t *workspace, __gm__ int64_t *reqId,
+    __gm__ int64_t *lastReqIdOut, __gm__ int32_t *stablePrefix,
+    __gm__ int32_t *slotToTokenOut, __gm__ int32_t *lruSlotsOut,
+    __gm__ int32_t *currentSlotsOut, __gm__ int32_t *missCountOut,
+    __gm__ int32_t *missTokensOut, __gm__ int32_t *missSlotsOut,
+    __gm__ int32_t *epochOut, __gm__ uint64_t *profileOut,
+    uint32_t profileEnabled)
+{
+    RecordV3Stage(profileOut, profileEnabled, 0);
+    FusedV2ResetPrepareUb(workspace, reqId, lastReqIdOut, stablePrefix);
+    RecordV3Stage(profileOut, profileEnabled, 1);
+    __ubuf__ int32_t *control = workspace + SCAN_CONTROL_OFFSET;
+    if (control[CONTROL_RESET_ROW] != 0) {
+        FusedV2ResetFastPath<true>(workspace);
+    } else {
+        FusedV3NormalPlan(workspace, profileOut, profileEnabled);
+        FusedV2AssignRebuildUb(workspace);
+    }
+    RecordV3Stage(profileOut, profileEnabled, 6);
+    if (DIRECT_GM) {
+        PublishFusedV2StateDirectGm(
+            workspace, reqId, lastReqIdOut, slotToTokenOut, lruSlotsOut,
+            currentSlotsOut, missCountOut, missTokensOut, missSlotsOut,
+            epochOut);
+    } else {
+        PublishFusedV3ScalarsDirectGm(
+            workspace, reqId, lastReqIdOut, missCountOut, epochOut);
+    }
+    RecordV3Stage(profileOut, profileEnabled, 7);
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_FUSED_V2_THREADS) inline void
+LruCompactFusedV3DirectVf(
+    __ubuf__ int32_t *workspace, __gm__ int64_t *reqId,
+    __gm__ int64_t *lastReqIdOut, __gm__ int32_t *stablePrefix,
+    __gm__ int32_t *slotToTokenOut, __gm__ int32_t *lruSlotsOut,
+    __gm__ int32_t *currentSlotsOut, __gm__ int32_t *missCountOut,
+    __gm__ int32_t *missTokensOut, __gm__ int32_t *missSlotsOut,
+    __gm__ int32_t *epochOut, __gm__ uint64_t *profileOut,
+    uint32_t profileEnabled)
+{
+    LruCompactFusedV3Body<true>(
+        workspace, reqId, lastReqIdOut, stablePrefix, slotToTokenOut,
+        lruSlotsOut, currentSlotsOut, missCountOut, missTokensOut,
+        missSlotsOut, epochOut, profileOut, profileEnabled);
+}
+
+__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_FUSED_V2_THREADS) inline void
+LruCompactFusedV3Mte3Vf(
+    __ubuf__ int32_t *workspace, __gm__ int64_t *reqId,
+    __gm__ int64_t *lastReqIdOut, __gm__ int32_t *stablePrefix,
+    __gm__ int32_t *slotToTokenOut, __gm__ int32_t *lruSlotsOut,
+    __gm__ int32_t *currentSlotsOut, __gm__ int32_t *missCountOut,
+    __gm__ int32_t *missTokensOut, __gm__ int32_t *missSlotsOut,
+    __gm__ int32_t *epochOut, __gm__ uint64_t *profileOut,
+    uint32_t profileEnabled)
+{
+    LruCompactFusedV3Body<false>(
+        workspace, reqId, lastReqIdOut, stablePrefix, slotToTokenOut,
+        lruSlotsOut, currentSlotsOut, missCountOut, missTokensOut,
+        missSlotsOut, epochOut, profileOut, profileEnabled);
+}
+
+// This identity VF is intentional: official mixed-programming sequencing
+// makes a SIMD-produced UB buffer a supported V_MTE3 producer. It also keeps
+// the experimental path disjoint from the failed direct SIMT->MTE3 probe.
+__simd_vf__ inline void StageInt32ForMte3(
+    __ubuf__ int32_t *destination, __ubuf__ int32_t *source,
+    uint32_t count)
+{
+    AscendC::Reg::RegTensor<int32_t> values;
+    AscendC::Reg::MaskReg mask;
+    constexpr uint32_t oneRepeat = AscendC::GetVecLen() / sizeof(int32_t);
+    uint32_t remaining = count;
+    for (uint32_t offset = 0; offset < count; offset += oneRepeat) {
+        mask = AscendC::Reg::UpdateMask<int32_t>(remaining);
+        AscendC::Reg::LoadAlign(values, source + offset);
+        AscendC::Reg::StoreAlign(destination + offset, values, mask);
+    }
+}
+
 __aicore__ inline void CopyGmToUb(
     __ubuf__ int32_t *destination, __gm__ int32_t *source,
     uint32_t blocks)
@@ -656,6 +978,98 @@ extern "C" __global__ __vector__ void OffloadLruCompactFusedMixedUbV2Kernel(
     // entries, 32-lane asc_shfl_up semantics, and direct-GM visibility.
 }
 
+extern "C" __global__ __vector__ void OffloadLruCompactFusedMixedUbV3Kernel(
+    GM_ADDR reqIds, GM_ADDR lastReqIds, GM_ADDR topkIndices,
+    GM_ADDR stablePrefixLens, GM_ADDR slotToToken, GM_ADDR lruSlots,
+    GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
+    GM_ADDR missSlots, GM_ADDR epoch, GM_ADDR profileOutput, int64_t row,
+    uint32_t useMte3, uint32_t profileEnabled)
+{
+    AscendC::InitSocState();
+    constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);
+    constexpr event_t V_MTE3_EVENT = static_cast<event_t>(1);
+    extern __ubuf__ int32_t workspace[];
+
+    auto *reqIdRow = reinterpret_cast<__gm__ int64_t *>(reqIds) + row;
+    auto *lastReqIdRow = reinterpret_cast<__gm__ int64_t *>(lastReqIds) + row;
+    auto *topkIndicesRow = reinterpret_cast<__gm__ int32_t *>(topkIndices) +
+                           row * LRU_FUSED_V2_TOPK;
+    auto *stablePrefixRow =
+        reinterpret_cast<__gm__ int32_t *>(stablePrefixLens) + row;
+    auto *slotToTokenRow = reinterpret_cast<__gm__ int32_t *>(slotToToken) +
+                           row * LRU_FUSED_V2_CAPACITY;
+    auto *lruSlotsRow = reinterpret_cast<__gm__ int32_t *>(lruSlots) +
+                        row * LRU_FUSED_V2_CAPACITY;
+    auto *currentSlotsRow = reinterpret_cast<__gm__ int32_t *>(currentSlots) +
+                            row * LRU_FUSED_V2_TOPK;
+    auto *missCountRow = reinterpret_cast<__gm__ int32_t *>(missCount) + row;
+    auto *missTokensRow = reinterpret_cast<__gm__ int32_t *>(missTokens) +
+                          row * LRU_FUSED_V2_TOPK;
+    auto *missSlotsRow = reinterpret_cast<__gm__ int32_t *>(missSlots) +
+                         row * LRU_FUSED_V2_TOPK;
+    auto *epochRow = reinterpret_cast<__gm__ int32_t *>(epoch);
+    auto *profileRow = reinterpret_cast<__gm__ uint64_t *>(profileOutput);
+
+    CopyGmToUb(workspace + TOPK_OFFSET, topkIndicesRow,
+               LRU_FUSED_V2_TOPK_BLOCKS);
+    CopyGmToUb(workspace + SLOT_TO_TOKEN_OFFSET, slotToTokenRow,
+               LRU_FUSED_V2_CAPACITY_BLOCKS);
+    CopyGmToUb(workspace + LRU_SLOTS_OFFSET, lruSlotsRow,
+               LRU_FUSED_V2_CAPACITY_BLOCKS);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
+
+    if (useMte3 == 0) {
+        asc_vf_call<LruCompactFusedV3DirectVf>(
+            dim3(LRU_FUSED_V2_THREADS), workspace, reqIdRow, lastReqIdRow,
+            stablePrefixRow, slotToTokenRow, lruSlotsRow, currentSlotsRow,
+            missCountRow, missTokensRow, missSlotsRow, epochRow, profileRow,
+            profileEnabled);
+        return;
+    }
+
+    asc_vf_call<LruCompactFusedV3Mte3Vf>(
+        dim3(LRU_FUSED_V2_THREADS), workspace, reqIdRow, lastReqIdRow,
+        stablePrefixRow, slotToTokenRow, lruSlotsRow, currentSlotsRow,
+        missCountRow, missTokensRow, missSlotsRow, epochRow, profileRow,
+        profileEnabled);
+
+    asc_vf_call<StageInt32ForMte3>(
+        workspace + V3_STAGE_SLOT_TO_TOKEN_OFFSET,
+        workspace + SLOT_TO_TOKEN_OFFSET, LRU_FUSED_V2_CAPACITY);
+    asc_vf_call<StageInt32ForMte3>(
+        workspace + V3_STAGE_LRU_SLOTS_OFFSET,
+        workspace + LRU_SLOTS_OFFSET, LRU_FUSED_V2_CAPACITY);
+    asc_vf_call<StageInt32ForMte3>(
+        workspace + V3_STAGE_CURRENT_SLOTS_OFFSET,
+        workspace + CURRENT_SLOTS_OFFSET, LRU_FUSED_V2_TOPK);
+    asc_vf_call<StageInt32ForMte3>(
+        workspace + V3_STAGE_MISS_TOKENS_OFFSET,
+        workspace + MISS_TOKENS_OFFSET, LRU_FUSED_V2_TOPK);
+    asc_vf_call<StageInt32ForMte3>(
+        workspace + V3_STAGE_MISS_SLOTS_OFFSET,
+        workspace + MISS_SLOTS_OFFSET, LRU_FUSED_V2_TOPK);
+
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_EVENT);
+    asc_copy_ub2gm_align(
+        slotToTokenRow, workspace + V3_STAGE_SLOT_TO_TOKEN_OFFSET,
+        LRU_FUSED_V2_CAPACITY_BYTES);
+    asc_copy_ub2gm_align(
+        lruSlotsRow, workspace + V3_STAGE_LRU_SLOTS_OFFSET,
+        LRU_FUSED_V2_CAPACITY_BYTES);
+    asc_copy_ub2gm_align(
+        currentSlotsRow, workspace + V3_STAGE_CURRENT_SLOTS_OFFSET,
+        LRU_FUSED_V2_TOPK_BYTES);
+    asc_copy_ub2gm_align(
+        missTokensRow, workspace + V3_STAGE_MISS_TOKENS_OFFSET,
+        LRU_FUSED_V2_TOPK_BYTES);
+    asc_copy_ub2gm_align(
+        missSlotsRow, workspace + V3_STAGE_MISS_SLOTS_OFFSET,
+        LRU_FUSED_V2_TOPK_BYTES);
+    AscendC::PipeBarrier<PIPE_ALL>();
+}
+
 namespace {
 
 void LaunchFusedV2(
@@ -694,6 +1108,44 @@ void LaunchFusedV2(
         reinterpret_cast<GM_ADDR>(missSlots), epochBytes, row, useWarpScan);
 }
 
+void LaunchFusedV3(
+    uint64_t reqIds, uint64_t lastReqIds, uint64_t topkIndices,
+    uint64_t stablePrefixLens, uint64_t slotToToken, uint64_t lruSlots,
+    uint64_t currentSlots, uint64_t missCount, uint64_t missTokens,
+    uint64_t missSlots, uint64_t tokenMarkWorkspace,
+    uint64_t tokenPosWorkspace, uint64_t epochs, int64_t row,
+    int64_t topk, int64_t capacity, int64_t maxToken, void *stream,
+    uint32_t useMte3, uint32_t profileEnabled)
+{
+    if (row < 0 || topk != LRU_FUSED_V2_TOPK ||
+        capacity != LRU_FUSED_V2_CAPACITY ||
+        maxToken != LRU_FUSED_V2_MAX_TOKEN) {
+        return;
+    }
+    (void)tokenPosWorkspace;
+    int64_t workspaceIndex = row % LRU_FUSED_V2_WORKSPACE_THREADS;
+    auto *epochRow = reinterpret_cast<int32_t *>(epochs) + workspaceIndex;
+    auto *epochBytes = reinterpret_cast<uint8_t *>(epochRow);
+    auto *profileRow = reinterpret_cast<uint64_t *>(tokenMarkWorkspace) +
+                       workspaceIndex * (LRU_FUSED_V2_MAX_TOKEN / 2U);
+    auto *profileBytes = reinterpret_cast<uint8_t *>(profileRow);
+    uint32_t dynamicUbBytes = useMte3 != 0 ?
+        FUSED_V3_MTE3_DYNAMIC_UB_BYTES : FUSED_V2_DYNAMIC_UB_BYTES;
+
+    OffloadLruCompactFusedMixedUbV3Kernel<<<1, dynamicUbBytes, stream>>>(
+        reinterpret_cast<GM_ADDR>(reqIds),
+        reinterpret_cast<GM_ADDR>(lastReqIds),
+        reinterpret_cast<GM_ADDR>(topkIndices),
+        reinterpret_cast<GM_ADDR>(stablePrefixLens),
+        reinterpret_cast<GM_ADDR>(slotToToken),
+        reinterpret_cast<GM_ADDR>(lruSlots),
+        reinterpret_cast<GM_ADDR>(currentSlots),
+        reinterpret_cast<GM_ADDR>(missCount),
+        reinterpret_cast<GM_ADDR>(missTokens),
+        reinterpret_cast<GM_ADDR>(missSlots), epochBytes, profileBytes, row,
+        useMte3, profileEnabled);
+}
+
 } // namespace
 
 extern "C" void OffloadOpsLruCompactFusedMixedUbV2(
@@ -724,4 +1176,36 @@ extern "C" void OffloadOpsLruCompactFusedMixedUbV2Warp(
         slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
         miss_slots, token_mark_workspace, token_pos_workspace, epochs, row,
         topk, capacity, max_token, stream, 1);
+}
+
+extern "C" void OffloadOpsLruCompactFusedMixedUbV3(
+    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices,
+    uint64_t stable_prefix_lens, uint64_t slot_to_token, uint64_t lru_slots,
+    uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
+    uint64_t miss_slots, uint64_t token_mark_workspace,
+    uint64_t token_pos_workspace, uint64_t epochs, int64_t row,
+    int64_t topk, int64_t capacity, int64_t max_token, void *stream,
+    uint32_t profile_enabled)
+{
+    LaunchFusedV3(
+        req_ids, last_req_ids, topk_indices, stable_prefix_lens,
+        slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
+        miss_slots, token_mark_workspace, token_pos_workspace, epochs, row,
+        topk, capacity, max_token, stream, 0, profile_enabled);
+}
+
+extern "C" void OffloadOpsLruCompactFusedMixedUbV3Mte3(
+    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices,
+    uint64_t stable_prefix_lens, uint64_t slot_to_token, uint64_t lru_slots,
+    uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
+    uint64_t miss_slots, uint64_t token_mark_workspace,
+    uint64_t token_pos_workspace, uint64_t epochs, int64_t row,
+    int64_t topk, int64_t capacity, int64_t max_token, void *stream,
+    uint32_t profile_enabled)
+{
+    LaunchFusedV3(
+        req_ids, last_req_ids, topk_indices, stable_prefix_lens,
+        slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
+        miss_slots, token_mark_workspace, token_pos_workspace, epochs, row,
+        topk, capacity, max_token, stream, 1, profile_enabled);
 }
