@@ -84,6 +84,12 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2
 # Fused V2 plus 32-lane warp-prefix stable scans.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2_warp
 
+# Fused V3: deterministic UB atomics plus all-hit continuation.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3
+
+# V3 publication experiment: SIMD staging followed by MTE3.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3_mte3
+
 # Optional compile-time-specialized lane count; defaults to the validated 128.
 export MF_LRU_COMPACT_PARALLEL_THREADS=256
 ```
@@ -132,10 +138,27 @@ as independent misses, and directly constructs the identity-LRU rotation.
 `mixed_ub_fused_v2_warp` shares all V2 business logic and changes only the
 stable scan. Thirty-two 32-lane warps use `asc_shfl_up`; warp 0 prefixes the 32
 warp totals. This reduces each scan from eleven to three full-block barriers.
-Both V2 backends remain `NEEDS_SERVER_CONFIRMATION` for Bisheng compilation,
-A5 correctness, and performance. The existing
+Both V2 backends have passed A5 correctness and 1000-repeat performance runs.
+The warp backend measured 0.018 ms fresh, 0.469 ms all-hit, and 0.335 ms at
+50% hit/50% miss. The existing
 `simt_gm`, serial `mixed_ub`, and `mixed_ub_parallel` backends are unchanged and
 remain available as rollback/parity references.
+
+`mixed_ub_fused_v3` keeps the V2-warp layout and reset path. It uses UB
+`asc_atomic_min` to build the duplicate-safe first Top-K position in parallel,
+and UB `asc_atomic_max` to elect the global last old-LRU resident owner. The
+latter removes V2's quadratic later-lane search. A block-wide any-miss
+reduction skips the two miss scans and miss-only work when all valid Top-K
+positions are resident. `MF_LRU_COMPACT_V3_PROFILE=1` records eight device
+clock stamps in the otherwise internal `token_mark` workspace.
+
+`mixed_ub_fused_v3_mte3` is deliberately separate. It expands dynamic UB from
+114720 to 172064 bytes, copies 57344 bytes of final array state through a SIMD
+identity VF into a disjoint staging tail, then uses `V_MTE3` and five aligned
+UB-to-GM copies. Scalars remain direct GM. This follows the documented
+SIMT-VF-to-SIMD-VF sequencing and does not retry the failed direct
+SIMT-produced-dynamic-UB-to-MTE3 path. Both V3 backends are
+`NEEDS_SERVER_CONFIRMATION` for CANN 9.1 Bisheng compilation and A5 runtime.
 
 The serial `mixed_ub` and 128-thread `mixed_ub_parallel` production shapes have
 been built and validated on A5. Bisheng acceptance, correctness, and

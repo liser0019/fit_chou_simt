@@ -411,7 +411,64 @@ These are whole Compact submit+synchronize measurements, not kernel-only
 profiles. Record the same metric in separate processes for 64/256/512/1024;
 do not make any algorithm or storage change during the sweep.
 
-## 6. Deferred profiler A/B
+## 6. Fused V3 steady-state and publication experiment
+
+V2-warp is the frozen comparison point. V3 direct-GM changes three normal-path
+operations: parallel first-position `atomicMin`, global resident-owner
+`atomicMax`, and an all-hit continuation that avoids miss scans. V3-MTE3 has
+identical business logic and changes only final publication through a disjoint
+SIMD-produced 57344-byte staging tail.
+
+Build and install once with the same A5 architecture settings used by V2. In
+fresh processes, run the complete suite for each backend:
+
+```bash
+for backend in mixed_ub_fused_v2_warp mixed_ub_fused_v3 mixed_ub_fused_v3_mte3; do
+  MF_RUN_A5_SIMT_TESTS=1 \
+  MF_RUN_A5_SIMT_STRESS=1 \
+  MF_A5_SIMT_REPEATS=1000 \
+  MF_A5_SIMT_PERF_REPEATS=1000 \
+  MF_LRU_COMPACT_PLAN_IMPL="$backend" \
+  python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+    2>&1 | tee "/workspace/logs/lru_${backend}_1000.log"
+done
+```
+
+Require matching `external_state_sha256` values for reset and semantic
+matrices. Compare every external tensor for fresh, all-hit, partial-hit,
+duplicates, invalid Top-K/LRU, and epoch cases. A compile or runtime failure in
+V3-MTE3 must not block validation of direct-GM V3.
+
+The optional 25%/75% hit sweep is:
+
+```bash
+for backend in mixed_ub_fused_v2_warp mixed_ub_fused_v3; do
+  MF_RUN_A5_SIMT_TESTS=1 \
+  MF_RUN_A5_SIMT_HIT_RATIO_SWEEP=1 \
+  MF_A5_SIMT_PERF_REPEATS=1000 \
+  MF_LRU_COMPACT_PLAN_IMPL="$backend" \
+  python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+    2>&1 | tee "/workspace/logs/lru_${backend}_ratio.log"
+done
+```
+
+For low-intrusion direct-GM stage timing, use a separate process. Eight
+`clock()` stamps are written into V3's otherwise internal token-mark workspace;
+the test prints seven cycle deltas:
+
+```bash
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
+MF_LRU_COMPACT_V3_PROFILE=1 \
+python3 test/python/acc_offload/test_simt_operators_npu.py \
+  TestA5SimtOperators.test_lru_compact_v3_stage_profile -v
+```
+
+`clock()` instrumentation is diagnostic and must remain disabled for latency
+comparisons. The MTE3 experiment still requires explicit confirmation of
+SIMD-staging visibility, five aligned copies, and completion at kernel return.
+
+## 7. Deferred profiler A/B
 
 Use identical model, prompt (2048 tokens), completion length, warmup,
 profiling window, and process lifecycle. Record:

@@ -225,6 +225,73 @@ def tiled_parallel_lru_compact_model(
     }
 
 
+def fused_v3_atomic_owner_model(
+    topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru_slots,
+    max_token,
+):
+    """CPU oracle for V3's associative first/last ownership maps."""
+    capacity = len(slot_to_token)
+    if last_req_id != req_id:
+        return fused_v2_reset_fast_path_model(topk, req_id, capacity, max_token)
+
+    stable_prefix_len = min(max(stable_prefix_len, 0), max_token)
+    current_slots = [-1] * len(topk)
+    miss_tokens = [-1] * len(topk)
+    miss_slots = [-1] * len(topk)
+    for slot, token in enumerate(slot_to_token):
+        if 0 <= token < max_token and token >= stable_prefix_len:
+            slot_to_token[slot] = -1
+
+    # atomicMin/atomicMax are modeled as mathematical min/max so scheduling
+    # cannot influence first Top-K or last old-LRU ownership.
+    first_pos = [len(topk)] * max_token
+    for pos, token in enumerate(topk):
+        if 0 <= token < max_token:
+            first_pos[token] = min(first_pos[token], pos)
+
+    encoded_lru = [-1] * capacity
+    last_order = [-1] * max_token
+    for order, slot in enumerate(lru_slots):
+        if not 0 <= slot < capacity:
+            continue
+        token = slot_to_token[slot]
+        if 0 <= token < max_token and first_pos[token] < len(topk):
+            encoded_lru[order] = -slot - 2
+            last_order[token] = max(last_order[token], order)
+        else:
+            encoded_lru[order] = slot
+    for order, encoded in enumerate(encoded_lru):
+        if encoded <= -2:
+            slot = -encoded - 2
+            token = slot_to_token[slot]
+            if last_order[token] == order:
+                current_slots[first_pos[token]] = slot
+
+    evictable = [value for value in encoded_lru if value >= 0]
+    hits = [-value - 2 for value in encoded_lru if value <= -2]
+    misses = [
+        (token, pos) for pos, token in enumerate(topk)
+        if 0 <= token < max_token and current_slots[pos] < 0
+    ]
+    assign_count = min(len(misses), len(evictable))
+    for miss_index, (token, pos) in enumerate(misses[:assign_count]):
+        slot = evictable[miss_index]
+        slot_to_token[slot] = token
+        current_slots[pos] = slot
+        miss_tokens[miss_index] = token
+        miss_slots[miss_index] = slot
+    lru_slots[:] = evictable[assign_count:] + miss_slots[:assign_count] + hits
+    return {
+        "last_req_id": req_id,
+        "current_slots": current_slots,
+        "miss_count": assign_count,
+        "miss_tokens": miss_tokens[:assign_count],
+        "miss_slots": miss_slots[:assign_count],
+        "slot_to_token": slot_to_token,
+        "lru_slots": lru_slots,
+    }
+
+
 def fused_v2_reset_fast_path_model(topk, req_id, capacity, max_token):
     """Reference for the V2 new-request identity-LRU specialization."""
     current_slots = [-1] * len(topk)
@@ -519,6 +586,36 @@ def test_parallel_thread_sweep_preserves_cross_tile_semantics():
         )
         assert actual == expected
         assert actual["current_slots"][0] == second_slot
+
+
+def test_fused_v3_atomic_first_last_maps_match_compatibility_oracle():
+    """Parallel min/max ownership preserves first-wins and last-wins."""
+    rng = random.Random(20260811)
+    explicit = [
+        # duplicate Top-K at both ends and duplicate residents far apart
+        ([4, 7, 4, -1, 32, 4], [4, 7, 4, -1, -1, 4], [0, 1, 2, 3, 4, 5]),
+        ([3, 3, 3, 3, 3, 3], [3, -1, 3, -1, 3, -1], [5, 0, 4, 1, 3, 2]),
+    ]
+    cases = list(explicit)
+    for _ in range(5000):
+        capacity, max_token, topk_size = 16, 32, 12
+        topk = [rng.randrange(-2, max_token + 2) for _ in range(topk_size)]
+        resident = [rng.randrange(-1, max_token) for _ in range(capacity)]
+        lru = list(range(capacity))
+        rng.shuffle(lru)
+        if rng.randrange(8) == 0:
+            lru[rng.randrange(capacity)] = -7
+        cases.append((topk, resident, lru))
+
+    for topk, resident, lru in cases:
+        max_token = 32
+        expected = lru_compact(
+            topk, 9, 9, 24, resident.copy(), lru.copy(), max_token
+        )
+        actual = fused_v3_atomic_owner_model(
+            topk, 9, 9, 24, resident.copy(), lru.copy(), max_token
+        )
+        assert actual == expected
 
 
 def test_address_generation_is_packed_and_filters_invalid_descriptors():
@@ -883,7 +980,14 @@ def test_fused_mixed_ub_v2_source_contract():
     assert "LRU_FUSED_V2_GM_INPUT_BYTES == 40960U" in fused
     assert "LRU_FUSED_V2_GM_OUTPUT_BYTES == 57360U" in fused
     assert "extern __ubuf__ int32_t workspace[]" in fused
-    assert fused.count("CopyGmToUb(") == 4  # declaration plus three calls
+    v2_outer = fused.split(
+        'extern "C" __global__ __vector__ void OffloadLruCompactFusedMixedUbV2Kernel',
+        maxsplit=1,
+    )[1].split(
+        'extern "C" __global__ __vector__ void OffloadLruCompactFusedMixedUbV3Kernel',
+        maxsplit=1,
+    )[0]
+    assert v2_outer.count("CopyGmToUb(") == 3
     copy_section = fused.split(
         "// V1 copied seven arrays (88 KiB).", maxsplit=1
     )[1].split("HardEvent::MTE2_V", maxsplit=1)[0]
@@ -909,8 +1013,9 @@ def test_fused_mixed_ub_v2_source_contract():
     assert "asc_shfl_up(" in fused
     assert "LRU_FUSED_V2_WARP_SIZE = 32" in fused
     assert "LRU_FUSED_V2_WARP_COUNT == 32U" in fused
-    assert "HardEvent::V_MTE3" not in fused
-    assert "atomic" not in fused.lower()
+    v2_only = fused.split("RecordV3Stage", maxsplit=1)[0]
+    assert "HardEvent::V_MTE3" not in v2_only
+    assert "asc_atomic_" not in v2_only
     assert "__popc" not in fused
     assert "asc_ballot" not in fused
     assert "OffloadOpsLruCompactFusedMixedUbV2(" in header
@@ -922,6 +1027,52 @@ def test_fused_mixed_ub_v2_source_contract():
     assert "scan=warp_prefix warp_size=32 warp_count=32" in host
     assert "OffloadOpsLruCompactFusedMixedUbV2(" in host
     assert "OffloadOpsLruCompactFusedMixedUbV2Warp(" in host
+
+
+def test_fused_mixed_ub_v3_source_contract():
+    """V3 isolates deterministic atomics and SIMD-staged MTE3 publication."""
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    fused = (
+        operators / "acc_offload_lru_compact_fused_ub_v2.cpp"
+    ).read_text(encoding="utf-8")
+    header = (
+        operators / "acc_offload_lru_compact_fused_ub_v2.h"
+    ).read_text(encoding="utf-8")
+    host = (
+        repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp"
+    ).read_text(encoding="utf-8")
+
+    assert '#include "simt_api/device_atomic_functions.h"' in fused
+    assert "asc_atomic_min(tokenPos + token" in fused
+    assert "asc_atomic_max(tokenMark + token" in fused
+    assert "FusedV3NormalPlan" in fused
+    assert "BlockAny1024" in fused
+    assert "if (hasMiss != 0)" in fused
+    assert "for (uint32_t later = thread + 1" in fused  # frozen V2 only
+    v3_normal = fused.split("FusedV3NormalPlan", maxsplit=1)[1].split(
+        "PublishFusedV3ScalarsDirectGm", maxsplit=1
+    )[0]
+    assert "for (uint32_t later = thread + 1" not in v3_normal
+    assert "for (uint32_t pos = 0; pos < LRU_FUSED_V2_TOPK" not in v3_normal
+    assert "FUSED_V3_MTE3_DYNAMIC_UB_BYTES == 172064U" in fused
+    assert "__simd_vf__ inline void StageInt32ForMte3" in fused
+    assert "Reg::LoadAlign" in fused
+    assert "Reg::StoreAlign" in fused
+    assert "HardEvent::V_MTE3" in fused
+    assert "asc_copy_ub2gm_align(" in fused
+    assert "RecordV3Stage" in fused and "profileOut[stage] = clock();" in fused
+    for symbol in (
+        "OffloadOpsLruCompactFusedMixedUbV3",
+        "OffloadOpsLruCompactFusedMixedUbV3Mte3",
+    ):
+        assert symbol in fused
+        assert symbol in header
+        assert symbol in host
+    for backend in ("mixed_ub_fused_v3", "mixed_ub_fused_v3_mte3"):
+        assert f'std::strcmp(value, "{backend}")' in host
+    assert "topk_map=ub_atomic_min resident_owner=ub_atomic_max" in host
+    assert "output=simd_staging_mte3 mte3=true" in host
 
 
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
@@ -972,7 +1123,8 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_mte3=false"' in install
     assert (
         'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,'
-        'mixed_ub_fused,mixed_ub_fused_v2,mixed_ub_fused_v2_warp"' in install
+        'mixed_ub_fused,mixed_ub_fused_v2,mixed_ub_fused_v2_warp,'
+        'mixed_ub_fused_v3,mixed_ub_fused_v3_mte3"' in install
     )
     assert 'echo "mixed_ub_parallel_payload_bytes=90112"' in install
     assert 'echo "mixed_ub_parallel_supported_threads=64,128,256,512,1024"' in install
@@ -1004,8 +1156,15 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_fused_v2_warp_size=32"' in install
     assert 'echo "mixed_ub_fused_v2_warp_count=32"' in install
     assert 'echo "mixed_ub_fused_v2_warp_scan=warp_prefix"' in install
+    assert 'echo "mixed_ub_fused_v3_topk_map=ub_atomic_min"' in install
+    assert 'echo "mixed_ub_fused_v3_resident_owner=ub_atomic_max"' in install
+    assert 'echo "mixed_ub_fused_v3_all_hit_fast_path=true"' in install
+    assert 'echo "mixed_ub_fused_v3_mte3_dynamic_ub_bytes=172064"' in install
+    assert 'echo "mixed_ub_fused_v3_mte3_staging_bytes=57344"' in install
     assert "OffloadOpsLruCompactFusedMixedUbV2" in install
     assert "OffloadOpsLruCompactFusedMixedUbV2Warp" in install
+    assert "OffloadOpsLruCompactFusedMixedUbV3" in install
+    assert "OffloadOpsLruCompactFusedMixedUbV3Mte3" in install
     assert "OffloadOpsLruCompactFusedMixedUb" in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
@@ -1040,6 +1199,10 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "external_state_sha256=" in npu_test
     assert "test_lru_compact_production_shape_all_hit_performance" in npu_test
     assert "test_lru_compact_production_shape_partial_hit_performance" in npu_test
+    assert "test_lru_compact_production_shape_hit_ratio_performance" in npu_test
+    assert "test_lru_compact_v3_stage_profile" in npu_test
+    assert "MF_RUN_A5_SIMT_HIT_RATIO_SWEEP" in npu_test
+    assert "MF_LRU_COMPACT_V3_PROFILE" in npu_test
     for percentile in ("mean", "min", "p50", "p95", "p99", "max"):
         assert f'"{percentile}"' in npu_test
     assert "Later old-LRU duplicate must win" in npu_test
@@ -1071,6 +1234,7 @@ if __name__ == "__main__":
     test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
     test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates()
     test_parallel_thread_sweep_preserves_cross_tile_semantics()
+    test_fused_v3_atomic_first_last_maps_match_compatibility_oracle()
     test_fused_v2_reset_fast_path_preserves_duplicate_and_invalid_semantics()
     test_fused_v2_warp_prefix_matches_stable_inclusive_scan()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
@@ -1080,4 +1244,5 @@ if __name__ == "__main__":
     test_mixed_ub_plan_source_contract()
     test_fused_mixed_ub_source_contract()
     test_fused_mixed_ub_v2_source_contract()
+    test_fused_mixed_ub_v3_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

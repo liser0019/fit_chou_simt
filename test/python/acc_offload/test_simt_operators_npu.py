@@ -159,15 +159,20 @@ class TestA5SimtOperators(unittest.TestCase):
 
     def new_production_partial_hit_state(self):
         """Production shape with exactly half resident hits and half misses."""
+        return self.new_production_hit_count_state(1024)
+
+    def new_production_hit_count_state(self, hit_count):
+        """Production shape with an exact resident-hit prefix."""
         state = self.new_production_lru_state()
         topk = state["topk"]
         capacity = state["capacity"]
-        half = topk // 2
+        if not 0 <= hit_count <= topk:
+            raise ValueError("hit_count must be within the production Top-K")
         state["last_req_ids"].fill_(20260806)
         resident = torch.cat(
             (
-                torch.arange(half, dtype=torch.int32),
-                torch.full((capacity - half,), -1, dtype=torch.int32),
+                torch.arange(hit_count, dtype=torch.int32),
+                torch.full((capacity - hit_count,), -1, dtype=torch.int32),
             )
         ).view(1, -1).to(self.device)
         state["slot_to_token"].copy_(resident)
@@ -323,6 +328,58 @@ class TestA5SimtOperators(unittest.TestCase):
             "PRODUCTION_SIMT_LRU_PARTIAL_HIT_PERF_PASS "
             f"repeats={repeats} hits=1024 misses=1024 "
             f"{self.format_latency_summary(self.latency_summary(latencies))}",
+            flush=True,
+        )
+
+    def test_lru_compact_production_shape_hit_ratio_performance(self):
+        """Optional 25%/75% steady-state points for V3 bottleneck analysis."""
+        if os.getenv("MF_RUN_A5_SIMT_HIT_RATIO_SWEEP") != "1":
+            self.skipTest("set MF_RUN_A5_SIMT_HIT_RATIO_SWEEP=1")
+        repeats = int(os.getenv("MF_A5_SIMT_PERF_REPEATS", "100"))
+        for hit_count in (512, 1536):
+            expected_misses = 2048 - hit_count
+            latencies = []
+            baseline = None
+            for _ in range(repeats):
+                state = self.new_production_hit_count_state(hit_count)
+                started = time.perf_counter()
+                self.assertEqual(self.run_production_lru(state), 0)
+                torch.npu.synchronize()
+                latencies.append((time.perf_counter() - started) * 1000.0)
+                snapshot = self.snapshot_external_lru_state(state)
+                self.assertEqual(snapshot["miss_count"], [expected_misses])
+                if baseline is None:
+                    baseline = snapshot
+                else:
+                    self.assertEqual(snapshot, baseline)
+            print(
+                "PRODUCTION_SIMT_LRU_HIT_RATIO_PERF_PASS "
+                f"repeats={repeats} hits={hit_count} misses={expected_misses} "
+                f"{self.format_latency_summary(self.latency_summary(latencies))}",
+                flush=True,
+            )
+
+    def test_lru_compact_v3_stage_profile(self):
+        """Read V3's opt-in device clock stamps from internal workspace."""
+        if os.getenv("MF_LRU_COMPACT_V3_PROFILE") != "1":
+            self.skipTest("set MF_LRU_COMPACT_V3_PROFILE=1")
+        backend = os.getenv("MF_LRU_COMPACT_PLAN_IMPL", "")
+        if backend != "mixed_ub_fused_v3":
+            self.skipTest("stage stamps currently cover V3 direct-GM only")
+        state = self.new_production_lru_state()
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()  # untimed prime creates the all-hit state
+        state["token_mark"].zero_()
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()
+        stamps = state["token_mark"][0, :16].cpu().view(torch.int64).tolist()
+        deltas = [stamps[index + 1] - stamps[index] for index in range(7)]
+        self.assertTrue(all(delta >= 0 for delta in deltas))
+        print(
+            "PRODUCTION_SIMT_LRU_V3_STAGE_PROFILE_PASS "
+            "stages=reset_prepare,topk_map,resident_owner,stable_compact,"
+            "miss_or_all_hit,assign_rebuild,publication "
+            f"cycle_deltas={','.join(str(delta) for delta in deltas)}",
             flush=True,
         )
 
