@@ -22,6 +22,7 @@
 
 #ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
 #include "acc_offload_lru_compact_fused_ub.h"
+#include "acc_offload_lru_compact_fused_ub_v2.h"
 #include "acc_offload_lru_compact_mixed_ub.h"
 
 namespace {
@@ -30,6 +31,8 @@ enum class LruPlanBackend {
     MIXED_UB,
     MIXED_UB_PARALLEL,
     MIXED_UB_FUSED,
+    MIXED_UB_FUSED_V2,
+    MIXED_UB_FUSED_V2_WARP,
 };
 
 int32_t GetLruParallelThreads()
@@ -115,6 +118,25 @@ LruPlanBackend GetLruPlanBackend()
             std::fflush(stderr);
             return LruPlanBackend::MIXED_UB_FUSED;
         }
+        if (std::strcmp(value, "mixed_ub_fused_v2") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_FUSED_V2] backend=mixed_ub_fused_v2 threads=1024 "
+                "dynamic_ub_bytes=114720 gm_input_bytes=40960 "
+                "workspace_external=false reset_fast_path=true "
+                "scan=hillis_steele output=direct_gm mte3=false\n");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_FUSED_V2;
+        }
+        if (std::strcmp(value, "mixed_ub_fused_v2_warp") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_FUSED_V2] backend=mixed_ub_fused_v2_warp "
+                "threads=1024 dynamic_ub_bytes=114720 gm_input_bytes=40960 "
+                "workspace_external=false reset_fast_path=true "
+                "scan=warp_prefix warp_size=32 warp_count=32 "
+                "output=direct_gm mte3=false\n");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_FUSED_V2_WARP;
+        }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN] unknown MF_LRU_COMPACT_PLAN_IMPL=%s; using simt_gm\n",
             value);
@@ -141,6 +163,10 @@ void LogMixedUbShapeFallbackOnce(LruPlanBackend backend, int64_t numReqs, int64_
             backendName = "mixed_ub_parallel";
         } else if (backend == LruPlanBackend::MIXED_UB_FUSED) {
             backendName = "mixed_ub_fused";
+        } else if (backend == LruPlanBackend::MIXED_UB_FUSED_V2) {
+            backendName = "mixed_ub_fused_v2";
+        } else if (backend == LruPlanBackend::MIXED_UB_FUSED_V2_WARP) {
+            backendName = "mixed_ub_fused_v2_warp";
         }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN_FALLBACK] %s supports only production shape; "
@@ -167,6 +193,22 @@ void LaunchMixedUbCompact(
             // Unlike the two Plan-only mixed backends, this is one device
             // launch: Reset/Prepare/Plan/Assign/Rebuild share one UB lifetime.
             OffloadOpsLruCompactFusedMixedUb(
+                reqIds, lastReqIds, topkIndices, stablePrefixLens,
+                slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream);
+            continue;
+        }
+        if (backend == LruPlanBackend::MIXED_UB_FUSED_V2) {
+            OffloadOpsLruCompactFusedMixedUbV2(
+                reqIds, lastReqIds, topkIndices, stablePrefixLens,
+                slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream);
+            continue;
+        }
+        if (backend == LruPlanBackend::MIXED_UB_FUSED_V2_WARP) {
+            OffloadOpsLruCompactFusedMixedUbV2Warp(
                 reqIds, lastReqIds, topkIndices, stablePrefixLens,
                 slotToToken, lruSlots, currentSlots, missCount, missTokens,
                 missSlots, tokenMarkWorkspace, tokenPosWorkspace, epochs,

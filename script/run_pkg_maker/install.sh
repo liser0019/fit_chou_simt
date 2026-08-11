@@ -468,6 +468,7 @@ function try_install_extend()
             sparse_copy_source="acc_offload_sparse_copy.cpp"
             mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"
             fused_plan_source="acc_offload_lru_compact_fused_ub.cpp"
+            fused_plan_v2_source="acc_offload_lru_compact_fused_ub_v2.cpp"
             lru_compact_source="acc_offload_lru_compact_simt.cpp"
             resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
             sparse_copy_impl="aiv_datacopypad"
@@ -510,7 +511,7 @@ function try_install_extend()
             host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel_aiv -lmf_hybm_accoffload_kernel_simt"
             if ! build_acc_offload_device_library "${aiv_kernel_library}" aiv \
                 "${sparse_copy_source}" "${mixed_plan_source}" \
-                "${fused_plan_source}"; then
+                "${fused_plan_source}" "${fused_plan_v2_source}"; then
                 print "ERROR" "build simt_lru AIV SparseCopy/mixed-UB device library failed."
                 exit 1
             fi
@@ -542,6 +543,8 @@ function try_install_extend()
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUb ||
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUbParallel ||
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUb ||
+            ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV2 ||
+            ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV2Warp ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompact ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
             ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompact ||
@@ -688,7 +691,7 @@ function try_install_extend()
         if [ "${selected_kernel_impl}" == "simt_lru" ]; then
             echo "kernel_library_aiv=${aiv_kernel_library}"
             echo "kernel_library_simt=${simt_kernel_library}"
-            echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,mixed_ub_fused"
+            echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,mixed_ub_fused,mixed_ub_fused_v2,mixed_ub_fused_v2_warp"
             echo "lru_plan_default=simt_gm"
             echo "mixed_ub_payload_bytes=90112"
             echo "mixed_ub_allocation=extern_dynamic_ub"
@@ -711,6 +714,22 @@ function try_install_extend()
             echo "mixed_ub_fused_launches_per_row=1"
             echo "mixed_ub_fused_output_path=simt_direct_gm"
             echo "mixed_ub_fused_mte3=false"
+            echo "mixed_ub_fused_v2_threads=1024"
+            echo "mixed_ub_fused_v2_dynamic_ub_bytes=114720"
+            echo "mixed_ub_fused_v2_input_bytes=40960"
+            echo "mixed_ub_fused_v2_output_bytes=57360"
+            echo "mixed_ub_fused_v2_workspace_external=false"
+            echo "mixed_ub_fused_v2_epoch_compat=fixed_minus_two"
+            echo "mixed_ub_fused_v2_reset_fast_path=true"
+            echo "mixed_ub_fused_v2_scan=hillis_steele"
+            echo "mixed_ub_fused_v2_output_path=simt_direct_gm"
+            echo "mixed_ub_fused_v2_mte3=false"
+            echo "mixed_ub_fused_v2_warp_threads=1024"
+            echo "mixed_ub_fused_v2_warp_dynamic_ub_bytes=114720"
+            echo "mixed_ub_fused_v2_warp_size=32"
+            echo "mixed_ub_fused_v2_warp_count=32"
+            echo "mixed_ub_fused_v2_warp_scan=warp_prefix"
+            echo "mixed_ub_fused_v2_warp_block_barriers_per_scan=3"
         else
             echo "kernel_library=${single_kernel_library}"
         fi
@@ -748,7 +767,7 @@ function try_install_extend()
         for expected_manifest_line in \
             "kernel_library_aiv=${aiv_kernel_library}" \
             "kernel_library_simt=${simt_kernel_library}" \
-            "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,mixed_ub_fused" \
+            "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,mixed_ub_fused,mixed_ub_fused_v2,mixed_ub_fused_v2_warp" \
             "lru_plan_default=simt_gm" \
             "mixed_ub_payload_bytes=90112" \
             "mixed_ub_allocation=extern_dynamic_ub" \
@@ -770,7 +789,23 @@ function try_install_extend()
             "mixed_ub_fused_stages=reset,prepare,plan,assign,rebuild" \
             "mixed_ub_fused_launches_per_row=1" \
             "mixed_ub_fused_output_path=simt_direct_gm" \
-            "mixed_ub_fused_mte3=false"; do
+            "mixed_ub_fused_mte3=false" \
+            "mixed_ub_fused_v2_threads=1024" \
+            "mixed_ub_fused_v2_dynamic_ub_bytes=114720" \
+            "mixed_ub_fused_v2_input_bytes=40960" \
+            "mixed_ub_fused_v2_output_bytes=57360" \
+            "mixed_ub_fused_v2_workspace_external=false" \
+            "mixed_ub_fused_v2_epoch_compat=fixed_minus_two" \
+            "mixed_ub_fused_v2_reset_fast_path=true" \
+            "mixed_ub_fused_v2_scan=hillis_steele" \
+            "mixed_ub_fused_v2_output_path=simt_direct_gm" \
+            "mixed_ub_fused_v2_mte3=false" \
+            "mixed_ub_fused_v2_warp_threads=1024" \
+            "mixed_ub_fused_v2_warp_dynamic_ub_bytes=114720" \
+            "mixed_ub_fused_v2_warp_size=32" \
+            "mixed_ub_fused_v2_warp_count=32" \
+            "mixed_ub_fused_v2_warp_scan=warp_prefix" \
+            "mixed_ub_fused_v2_warp_block_barriers_per_scan=3"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
                 print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
                 exit 1

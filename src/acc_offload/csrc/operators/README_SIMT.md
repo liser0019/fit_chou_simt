@@ -78,6 +78,12 @@ export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
 # Experimental single-kernel Reset/Prepare/Plan/Assign/Rebuild fusion.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused
 
+# Fused V2: 40 KiB input, UB-local token workspace, reset fast path.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2
+
+# Fused V2 plus 32-lane warp-prefix stable scans.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v2_warp
+
 # Optional compile-time-specialized lane count; defaults to the validated 128.
 export MF_LRU_COMPACT_PARALLEL_THREADS=256
 ```
@@ -104,17 +110,30 @@ Both selectors are cached once per process, so thread sweeps require one
 process per value. An unsupported thread string logs an explicit error and
 uses `simt_gm`; it is never silently changed to another parallel width.
 
-`mixed_ub_fused` is a separate 1024-lane production-shape experiment. It
+`mixed_ub_fused` is the A5-validated 1024-lane fused golden. It
 preserves the seven golden 88 KiB region offsets, appends an 8 KiB
 `miss_slots` region and 16416 bytes of scan/control scratch, and launches one
 114720-byte dynamic-UB mixed kernel per row. Reset, Prepare, the validated
 Hillis-Steele Plan, Assign, and Rebuild communicate only through that UB
 lifetime. Final externally visible state is published with parallel SIMT
 direct-GM stores; V1 deliberately does not use MTE3, atomics, warp scans,
-double buffering, or a new-request fast path.
+double buffering, or a new-request fast path. A5 production, continuation, and
+semantic-matrix tests passed; its measured mean submit+synchronize latency was
+0.244 ms over 1000 fresh-state repetitions.
 
-The fused backend remains `NEEDS_SERVER_CONFIRMATION` for Bisheng compilation,
-A5 correctness, 100/1000-round determinism, and latency. The existing
+`mixed_ub_fused_v2` preserves V1's 114720-byte layout and direct-GM output but
+copies only the true input arrays (`topk_indices`, `slot_to_token`, and
+`lru_slots`), reducing large-array MTE2 input from 90112 to 40960 bytes.
+`token_mark/token_pos` remain ABI parameters but are rebuilt in UB and never
+read or published by V2. Epoch compatibility is published as `-2`. A
+new-request path stably ranks valid Top-K positions, keeps duplicate positions
+as independent misses, and directly constructs the identity-LRU rotation.
+
+`mixed_ub_fused_v2_warp` shares all V2 business logic and changes only the
+stable scan. Thirty-two 32-lane warps use `asc_shfl_up`; warp 0 prefixes the 32
+warp totals. This reduces each scan from eleven to three full-block barriers.
+Both V2 backends remain `NEEDS_SERVER_CONFIRMATION` for Bisheng compilation,
+A5 correctness, and performance. The existing
 `simt_gm`, serial `mixed_ub`, and `mixed_ub_parallel` backends are unchanged and
 remain available as rollback/parity references.
 
