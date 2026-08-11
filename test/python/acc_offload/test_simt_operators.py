@@ -530,6 +530,12 @@ def test_mixed_ub_plan_source_contract():
         "LruCompactPlanUbParallelVf(", maxsplit=1
     )[1].split("__aicore__ inline void CopyGmToUb", maxsplit=1)[0]
     assert "InclusiveScanPair128" in mixed
+    assert (
+        "__simt_callee__ __aicore__ inline void InclusiveScanPair128(" in mixed
+    )
+    assert (
+        "__simt_vf__ __aicore__ inline void InclusiveScanPair128(" not in mixed
+    )
     assert "asc_syncthreads();" in parallel
     assert "LRU_MIXED_PARALLEL_SCRATCH_BYTES = 4U * 1024U" in mixed
     assert "LRU_MIXED_PARALLEL_UB_BYTES == 92U * 1024U" in mixed

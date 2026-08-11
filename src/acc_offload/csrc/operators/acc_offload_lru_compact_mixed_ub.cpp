@@ -179,7 +179,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
 // Inclusive Hillis-Steele scan for two independent predicates. Callers place
 // their flags in evictA/hitA before entering. All 128 lanes execute the same
 // seven barriers; the final inclusive values are in evictB/hitB.
-__simt_vf__ __aicore__ inline void InclusiveScanPair128(
+__simt_callee__ __aicore__ inline void InclusiveScanPair128(
     __ubuf__ int32_t *evictA, __ubuf__ int32_t *evictB,
     __ubuf__ int32_t *hitA, __ubuf__ int32_t *hitB,
     uint32_t thread)
