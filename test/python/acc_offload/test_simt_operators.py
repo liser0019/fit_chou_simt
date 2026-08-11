@@ -706,6 +706,74 @@ def test_mixed_ub_plan_source_contract():
     assert "auto inputBytes = reinterpret_cast<uint8_t *>(input)" in probe
 
 
+def test_fused_mixed_ub_source_contract():
+    """Fused V1 changes phase residency, not the validated Plan algorithm."""
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    fused = (operators / "acc_offload_lru_compact_fused_ub.cpp").read_text(
+        encoding="utf-8"
+    )
+    fused_header = (
+        operators / "acc_offload_lru_compact_fused_ub.h"
+    ).read_text(encoding="utf-8")
+    host = (
+        repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp"
+    ).read_text(encoding="utf-8")
+
+    assert 'extern "C" __global__ __vector__ void OffloadLruCompactFusedMixedUbKernel' in fused
+    assert "__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_FUSED_THREADS)" in fused
+    for helper in (
+        "InclusiveScanPair1024",
+        "FusedResetPrepareUb",
+        "FusedPlanUb1024",
+        "FusedAssignRebuildUb",
+        "PublishFusedStateDirectGm",
+    ):
+        assert f"__simt_callee__ __aicore__ inline void {helper}(" in fused
+    assert "LRU_FUSED_THREADS = 1024" in fused
+    assert "GOLDEN_PAYLOAD_BYTES == 88U * 1024U" in fused
+    assert "MISS_SLOTS_OFFSET = GOLDEN_PAYLOAD_ELEMENTS" in fused
+    assert "FUSED_DYNAMIC_UB_BYTES == 114720U" in fused
+    assert "extern __ubuf__ int32_t workspace[]" in fused
+    assert "<<<1, FUSED_DYNAMIC_UB_BYTES, stream>>>" in fused
+    assert "HardEvent::MTE2_V" in fused
+    assert "HardEvent::V_MTE3" not in fused
+    assert "copy_gm_to_ubuf(" in fused
+    assert "copy_ubuf_to_gm(" not in fused
+    assert "asc_copy_ub2gm" not in fused
+    assert "TPipe" not in fused
+    assert "TBuf<" not in fused
+    assert "LocalMemAllocator" not in fused
+    assert "atomic" not in fused.lower()
+    assert "ballot" not in fused.lower()
+    assert "InclusiveScanPair1024(" in fused
+    assert "for (uint32_t pos = 0; pos < LRU_FUSED_TOPK; ++pos)" in fused
+    assert "isLastMatchingHitInTile" in fused
+    assert "*lastReqIdOut = *reqId;" in fused
+    assert "*missCountOut = control[CONTROL_MISS_COUNT];" in fused
+    assert "*epochOut = control[CONTROL_CURRENT_EPOCH];" in fused
+    for output in (
+        "slotToTokenOut[index] = slotToToken[index];",
+        "lruSlotsOut[index] = lruSlots[index];",
+        "currentSlotsOut[index] = currentSlots[index];",
+        "missTokensOut[index] = missTokens[index];",
+        "missSlotsOut[index] = missSlots[index];",
+        "tokenMarkOut[index] = tokenMark[index];",
+        "tokenPosOut[index] = tokenPos[index];",
+    ):
+        assert output in fused
+    assert "OffloadOpsLruCompactFusedMixedUb" in fused_header
+    assert '#include "acc_offload_lru_compact_fused_ub.h"' in host
+    assert "MIXED_UB_FUSED" in host
+    assert 'std::strcmp(value, "mixed_ub_fused")' in host
+    assert "[SIMT_LRU_FUSED] backend=mixed_ub_fused threads=1024" in host
+    fused_dispatch = host.split(
+        "if (backend == LruPlanBackend::MIXED_UB_FUSED)", maxsplit=1
+    )[1].split("OffloadOpsLruCompactBeforeMixedPlan", maxsplit=1)[0]
+    assert "OffloadOpsLruCompactFusedMixedUb(" in fused_dispatch
+    assert "continue;" in fused_dispatch
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -740,6 +808,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'aiv_kernel_library="libmf_hybm_accoffload_kernel_aiv.so"' in install
     assert 'simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"' in install
     assert 'mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"' in install
+    assert 'fused_plan_source="acc_offload_lru_compact_fused_ub.cpp"' in install
     assert "OffloadOpsLruCompactPlanMixedUb" in install
     assert "OffloadOpsLruCompactPlanMixedUbParallel" in install
     assert "OffloadOpsLruCompactBeforeMixedPlan" in install
@@ -750,7 +819,10 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_double_buffer=false"' in install
     assert 'echo "mixed_ub_output_path=simt_direct_gm"' in install
     assert 'echo "mixed_ub_mte3=false"' in install
-    assert 'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel"' in install
+    assert (
+        'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel,'
+        'mixed_ub_fused"' in install
+    )
     assert 'echo "mixed_ub_parallel_payload_bytes=90112"' in install
     assert 'echo "mixed_ub_parallel_supported_threads=64,128,256,512,1024"' in install
     assert 'echo "mixed_ub_parallel_default_threads=128"' in install
@@ -765,6 +837,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     )
     assert 'echo "mixed_ub_parallel_output_path=simt_direct_gm"' in install
     assert 'echo "mixed_ub_parallel_mte3=false"' in install
+    assert 'echo "mixed_ub_fused_threads=1024"' in install
+    assert 'echo "mixed_ub_fused_payload_bytes=98304"' in install
+    assert 'echo "mixed_ub_fused_scratch_bytes=16416"' in install
+    assert 'echo "mixed_ub_fused_dynamic_ub_bytes=114720"' in install
+    assert 'echo "mixed_ub_fused_launches_per_row=1"' in install
+    assert 'echo "mixed_ub_fused_output_path=simt_direct_gm"' in install
+    assert 'echo "mixed_ub_fused_mte3=false"' in install
+    assert "OffloadOpsLruCompactFusedMixedUb" in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
     assert "reject_device_symbol" in install
@@ -826,4 +906,5 @@ if __name__ == "__main__":
     test_production_shape_oracle_is_linear_and_deterministic()
     test_production_simt_source_contract()
     test_mixed_ub_plan_source_contract()
+    test_fused_mixed_ub_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

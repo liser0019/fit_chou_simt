@@ -86,6 +86,58 @@ threads  LRU tiles  TopK tiles  scratch bytes  dynamic UB bytes
 1024     4          2           16416          106528
 ```
 
+## Fused V1 candidate
+
+`mixed_ub_fused` is a separate structural experiment. It fixes the validated
+parallel Plan width at 1024 lanes and replaces the five per-row launches with
+one dav-c310 mixed launch:
+
+```text
+GM -> MTE2 -> dynamic UB
+   -> Reset -> Prepare -> Plan -> Assign -> Rebuild
+   -> parallel direct SIMT GM publication
+```
+
+The original seven-region 88 KiB layout is unchanged. V1 appends an 8 KiB
+`miss_slots` region, four 1024-element scan arrays, and eight aligned control
+integers:
+
+```text
+region                         offset       bytes
+topk_indices                       0         8192
+slot_to_token                   8192        16384
+lru_slots                      24576        16384
+current_slots                  40960         8192
+miss_tokens                    49152         8192
+token_mark                     57344        16384
+token_pos                      73728        16384
+miss_slots                     90112         8192
+scan/control                   98304        16416
+end                           114720
+```
+
+Select it in a fresh process with:
+
+```bash
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused
+```
+
+For the supported production shape, the log must contain:
+
+```text
+[SIMT_LRU_FUSED] backend=mixed_ub_fused threads=1024 dynamic_ub_bytes=114720 output=direct_gm mte3=false
+```
+
+It must not print `SIMT_LRU_PLAN_FALLBACK`, and the host must issue only
+`OffloadOpsLruCompactFusedMixedUb` for each row; it must not issue the old
+Before/Plan/After launch sequence. The existing Plan scan, thread-zero Top-K
+first-occurrence build, and duplicate-resident last-wins rule are unchanged.
+MTE3, atomics, warp scans, and fast paths remain outside V1.
+
+The fused source, its 114720-byte dynamic UB allocation, its larger
+`asc_vf_call` parameter list, and final direct-GM visibility are all
+`NEEDS_SERVER_CONFIRMATION`.
+
 ## 1. Build and install `simt_lru`
 
 Start with a healthy device context and load CANN 9.1.0:
@@ -123,7 +175,7 @@ cat "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/acc_offload_kernel_impl.info"
 
 nm -D --defined-only \
   "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/libmf_hybm_accoffload_kernel_aiv.so" |
-  awk '$NF ~ /OffloadOps(SparseCopy|LruCompactPlanMixedUb)/'
+  awk '$NF ~ /OffloadOps(SparseCopy|LruCompactPlanMixedUb|LruCompactFusedMixedUb)/'
 
 nm -D --defined-only \
   "$MEMFABRIC_HYBRID_EXTEND_LIB_PATH/libmf_hybm_accoffload_kernel_simt.so" |
@@ -147,9 +199,17 @@ mixed_ub_parallel_scratch_bytes_by_threads=64:4096,128:4096,256:4128,512:8224,10
 mixed_ub_parallel_dynamic_ub_bytes_by_threads=64:94208,128:94208,256:94240,512:98336,1024:106528
 mixed_ub_parallel_output_path=simt_direct_gm
 mixed_ub_parallel_mte3=false
+mixed_ub_fused_threads=1024
+mixed_ub_fused_payload_bytes=98304
+mixed_ub_fused_scratch_bytes=16416
+mixed_ub_fused_dynamic_ub_bytes=114720
+mixed_ub_fused_stages=reset,prepare,plan,assign,rebuild
+mixed_ub_fused_launches_per_row=1
+mixed_ub_fused_output_path=simt_direct_gm
+mixed_ub_fused_mte3=false
 ```
 
-Both mixed Plan symbols must exist only in the dav-c310 library.
+All mixed Plan/fused symbols must exist only in the dav-c310 library.
 
 ## 3. Correctness backend matrix in separate processes
 
@@ -175,6 +235,12 @@ MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
 MF_LRU_COMPACT_PARALLEL_THREADS=128 \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub_parallel.log
+
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SIMT_STRESS=1 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused \
+python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_fused.log
 ```
 
 For `1/2048/4096/4096`, either mixed mode must not print
@@ -182,12 +248,13 @@ For `1/2048/4096/4096`, either mixed mode must not print
 state, state continuation, duplicates, invalid tokens, epoch reset, all-hit,
 all-miss, and partial overlap cases.
 
-The 128-lane path is the frozen A5 baseline. For each other value, start a new
-process, require semantic-matrix correctness, then run 100 fresh-state
-repetitions. Only stable candidates proceed to 1000. The critical server
-questions are Bisheng specialization support and each lane count's convergent
-barrier behavior; a mismatch must be diagnosed before changing algorithm
-semantics.
+The 128-lane path remains the first validated parallel baseline. The 1024-lane
+path is the current frozen performance baseline for fused V1. For each value,
+start a new process, require semantic-matrix correctness, then run 100
+fresh-state repetitions. Only stable candidates proceed to 1000. The critical
+server questions are Bisheng specialization support and each lane count's
+convergent barrier behavior; a mismatch must be diagnosed before changing
+algorithm semantics.
 
 After the package builds, the controlled 100-repeat sweep is:
 
@@ -201,6 +268,20 @@ for threads in 64 128 256 512 1024; do
     2>&1 | tee "/workspace/logs/lru_plan_parallel_${threads}.log"
 done
 ```
+
+For fused V1, correctness gates precede timing. In a fresh process require:
+
+1. the production-shape semantic matrix;
+2. fresh-state 100 repetitions;
+3. all-miss followed by all-hit state continuation;
+4. duplicate Top-K and duplicate-resident cases;
+5. invalid token/LRU and epoch-reset cases;
+6. 1000 repetitions only after all prior checks pass.
+
+Compare all externally visible tensors against both `simt_gm` and the frozen
+1024-lane `mixed_ub_parallel` backend, including `last_req_ids`,
+`slot_to_token`, `lru_slots`, `current_slots`, `miss_count`, `miss_tokens`,
+`miss_slots`, `token_mark`, `token_pos`, and `epochs`.
 
 Each loop body starts a distinct Python process, which is required because
 both selectors are cached. Stop the sweep immediately after any device error.
@@ -227,6 +308,8 @@ export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
+
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused
 ```
 
 Keep SparseCopy on AIV/DataCopyPad. Do not use `simt_all` for registered Host
@@ -241,6 +324,8 @@ The already measured production-shape baselines are:
 simt_gm:  mean 2.325 ms, max 3.144 ms
 mixed_ub: mean 1.508 ms, max 3.056 ms
 mixed_ub_parallel/128: mean 0.463 ms over 1000 repetitions
+mixed_ub_parallel/1024: mean about 0.439-0.444 ms over 1000 repetitions
+aiv_all: mean about 0.368 ms in the same submit+synchronize harness
 ```
 
 These are whole Compact submit+synchronize measurements, not kernel-only
