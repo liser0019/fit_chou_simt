@@ -59,8 +59,23 @@ The stable `simt_gm` backend remains the default. Select the candidate with:
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 ```
 
-Only `topk=2048`, `capacity=4096`, `max_token=4096` enters this backend. Other
-shapes log a fallback and use `simt_gm`.
+The deterministic parallel V1 is a third, independent backend:
+
+```bash
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
+```
+
+Only `topk=2048`, `capacity=4096`, `max_token=4096` enters either mixed
+backend. Other shapes log a fallback and use `simt_gm`.
+
+The parallel V1 leaves the seven 88 KiB payload regions unchanged and appends
+a 4 KiB scan/control tail, so its launch-time dynamic UB is 94208 bytes. One
+128-lane block performs parallel reset, 128-element tiled LRU classification,
+stable predicate scans/scatters, tiled miss generation, and direct GM
+publication. Thread zero retains epoch control, Top-K first-occurrence index
+construction, and scalar finalization. Resident duplicates are deterministic:
+only the last matching hit in a tile writes `current_slots`, and later tiles
+overwrite earlier tiles in old-LRU order, matching the serial last-wins rule.
 
 ## 1. Build and install `simt_lru`
 
@@ -115,13 +130,21 @@ Require both device libraries as `DT_NEEDED`, `$ORIGIN`, no `not found`, and:
 mixed_ub_allocation=extern_dynamic_ub
 mixed_ub_output_path=simt_direct_gm
 mixed_ub_mte3=false
+mixed_ub_parallel_payload_bytes=90112
+mixed_ub_parallel_scratch_bytes=4096
+mixed_ub_parallel_dynamic_ub_bytes=94208
+mixed_ub_parallel_threads=128
+mixed_ub_parallel_tile_elements=128
+mixed_ub_parallel_output_path=simt_direct_gm
+mixed_ub_parallel_mte3=false
 ```
 
-The mixed Plan symbol must exist only in the dav-c310 library.
+Both mixed Plan symbols must exist only in the dav-c310 library.
 
-## 3. Correctness A/B in separate processes
+## 3. Correctness backend matrix in separate processes
 
-The selector is cached once per process. Run the full-state suite twice:
+The selector is cached once per process. Run the full-state suite once per
+backend; do not change the selector inside one Python process:
 
 ```bash
 MF_RUN_A5_SIMT_TESTS=1 \
@@ -135,33 +158,67 @@ MF_RUN_A5_SIMT_STRESS=1 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub_direct_gm.log
+
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SIMT_STRESS=1 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
+python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_parallel.log
 ```
 
-For `1/2048/4096/4096`, mixed mode must not print
+For `1/2048/4096/4096`, either mixed mode must not print
 `SIMT_LRU_PLAN_FALLBACK`. Compare every public state tensor, including fresh
 state, state continuation, duplicates, invalid tokens, epoch reset, all-hit,
 all-miss, and partial overlap cases.
 
-The critical server question is whether same-stream boundaries make direct VF
-GM stores visible to the following pure-SIMT Assign/Rebuild kernels. A mismatch
+The parallel candidate must be bitwise compatible with both validated
+backends. Its first server gates are 100 fresh-state repetitions, then 1000
+only after the 100-run test is stable. The critical server questions are the
+128-lane barrier contract and whether same-stream boundaries make direct VF GM
+stores visible to the following pure-SIMT Assign/Rebuild kernels. A mismatch
 must be diagnosed before changing algorithm semantics.
+
+For the second gate, rerun only after the 100-repeat matrix is clean:
+
+```bash
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_A5_SIMT_REPEATS=1000 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
+python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+  2>&1 | tee /workspace/logs/lru_plan_mixed_ub_parallel_1000.log
+```
 
 ## 4. Registered-Host chain and vLLM
 
-Only after both full-state suites pass, run the existing registered-Host
-three-operator chain and vLLM twice, changing only:
+Only after all three full-state suites pass, run the existing registered-Host
+three-operator chain and vLLM once per backend, changing only:
 
 ```bash
 export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
 # versus
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
+
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
 ```
 
 Keep SparseCopy on AIV/DataCopyPad. Do not use `simt_all` for registered Host
 DVA. Require HTTP 200, a live EngineCore after subsequent requests, and no
 507034/507035.
 
-## 5. Profiler A/B
+## 5. Submit/synchronize performance matrix
+
+The already measured production-shape baselines are:
+
+```text
+simt_gm:  mean 2.325 ms, max 3.144 ms
+mixed_ub: mean 1.508 ms, max 3.056 ms
+```
+
+These are whole Compact submit+synchronize measurements, not kernel-only
+profiles. Record the same metric for `mixed_ub_parallel` before making any
+further algorithm or storage changes.
+
+## 6. Deferred profiler A/B
 
 Use identical model, prompt (2048 tokens), completion length, warmup,
 profiling window, and process lifecycle. Record:
@@ -171,9 +228,8 @@ profiling window, and process lifecycle. Record:
 - total Compact duration;
 - end-to-end request latency.
 
-This experiment changes storage hierarchy and output mechanism, not Plan
-ordering or parallelism. Do not add prefix scans or parallel compaction until
-the controlled A/B is recorded.
+Do not attribute whole-Compact submit/synchronize speedup to one kernel until a
+kernel-level profile is collected.
 
 ## Failure handling
 

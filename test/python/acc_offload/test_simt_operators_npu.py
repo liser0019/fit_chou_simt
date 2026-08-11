@@ -183,7 +183,10 @@ class TestA5SimtOperators(unittest.TestCase):
         expected_slot_to_token = torch.cat(
             (torch.arange(topk, dtype=torch.int32), torch.full((capacity - topk,), -1, dtype=torch.int32))
         ).view(1, -1)
-        repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
+        default_repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
+        repeats = int(os.getenv("MF_A5_SIMT_REPEATS", str(default_repeats)))
+        if repeats <= 0:
+            self.fail("MF_A5_SIMT_REPEATS must be a positive integer")
         synchronized_latencies_ms = []
         baseline = None
 
@@ -252,6 +255,104 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(second["miss_count"], [0])
         self.assertEqual(second["miss_tokens"], [[-1] * topk])
         self.assertEqual(second["miss_slots"], [[-1] * topk])
+
+    def test_lru_compact_production_shape_semantic_matrix(self):
+        """Exercise mixed backends without falling through their shape gate."""
+        if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
+            self.skipTest("install simt_lru/simt_all with the production phased Compact")
+
+        topk, capacity, max_token = 2048, 4096, 4096
+        topk_values = [5, 8, 5, -1, max_token, 9] + list(range(100, 2142))
+        self.assertEqual(len(topk_values), topk)
+        resident = [-1] * capacity
+        resident[0] = 5
+        resident[1] = 8
+        resident[2] = 5  # Later old-LRU duplicate must win at first Top-K position.
+        resident[3] = 9
+        resident[4] = 4000  # Invalidated by stable_prefix_len.
+        resident[5] = 777
+        old_lru = list(range(capacity))
+        old_lru[-1] = -7  # Preserve the serial invalid-LRU-entry behavior.
+
+        # Small in-test compatibility oracle. It intentionally mirrors public
+        # Reset/Prepare/Plan/Assign/Rebuild semantics rather than device code.
+        expected_resident = resident.copy()
+        for slot, token in enumerate(expected_resident):
+            if 0 <= token < max_token and token >= 3500:
+                expected_resident[slot] = -1
+        first_pos = {}
+        for pos, token in enumerate(topk_values):
+            if 0 <= token < max_token and token not in first_pos:
+                first_pos[token] = pos
+        expected_current = [-1] * topk
+        hits = []
+        evictable = []
+        for slot in old_lru:
+            if not 0 <= slot < capacity:
+                continue
+            token = expected_resident[slot]
+            if token in first_pos:
+                expected_current[first_pos[token]] = slot
+                hits.append(slot)
+            else:
+                evictable.append(slot)
+        misses = [
+            (token, pos)
+            for pos, token in enumerate(topk_values)
+            if 0 <= token < max_token and expected_current[pos] < 0
+        ]
+        assign_count = min(len(misses), len(evictable))
+        expected_miss_tokens = [-1] * topk
+        expected_miss_slots = [-1] * topk
+        for miss_index, (token, pos) in enumerate(misses[:assign_count]):
+            slot = evictable[miss_index]
+            expected_resident[slot] = token
+            expected_current[pos] = slot
+            expected_miss_tokens[miss_index] = token
+            expected_miss_slots[miss_index] = slot
+        expected_lru = (
+            evictable[assign_count:]
+            + expected_miss_slots[:assign_count]
+            + hits
+            + [-1] * (capacity - len(evictable) - len(hits))
+        )
+
+        state = {
+            "num_reqs": 1,
+            "topk": topk,
+            "capacity": capacity,
+            "max_token": max_token,
+            "req_ids": self.npu_tensor([99], torch.int64),
+            "last_req_ids": self.npu_tensor([99], torch.int64),
+            "topk_indices": self.npu_tensor([topk_values], torch.int32),
+            "stable_prefix": self.npu_tensor([3500], torch.int32),
+            "slot_to_token": self.npu_tensor([resident], torch.int32),
+            "lru_slots": self.npu_tensor([old_lru], torch.int32),
+            "current_slots": torch.full((1, topk), -1, dtype=torch.int32,
+                                        device=self.device),
+            "miss_count": torch.zeros(1, dtype=torch.int32, device=self.device),
+            "miss_tokens": torch.full((1, topk), -1, dtype=torch.int32,
+                                      device=self.device),
+            "miss_slots": torch.full((1, topk), -1, dtype=torch.int32,
+                                     device=self.device),
+            "token_mark": torch.zeros((8, max_token), dtype=torch.int32,
+                                      device=self.device),
+            "token_pos": torch.full((8, max_token), -1, dtype=torch.int32,
+                                    device=self.device),
+            "epochs": torch.full((8,), 1 - (1 << 30), dtype=torch.int32,
+                                 device=self.device),
+        }
+        self.assertEqual(self.run_production_lru(state), 0)
+        torch.npu.synchronize()
+        actual = self.snapshot_external_lru_state(state)
+        self.assertEqual(actual["last_req_ids"], [99])
+        self.assertEqual(actual["slot_to_token"], [expected_resident])
+        self.assertEqual(actual["lru_slots"], [expected_lru])
+        self.assertEqual(actual["current_slots"], [expected_current])
+        self.assertEqual(actual["miss_count"], [assign_count])
+        self.assertEqual(actual["miss_tokens"], [expected_miss_tokens])
+        self.assertEqual(actual["miss_slots"], [expected_miss_slots])
+        self.assertEqual(state["epochs"][0].cpu().item(), -2)
 
     def test_lru_compact_duplicate_compat_semantics(self):
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":

@@ -27,6 +27,7 @@ namespace {
 enum class LruPlanBackend {
     SIMT_GM,
     MIXED_UB,
+    MIXED_UB_PARALLEL,
 };
 
 LruPlanBackend GetLruPlanBackend()
@@ -45,6 +46,12 @@ LruPlanBackend GetLruPlanBackend()
             std::fflush(stderr);
             return LruPlanBackend::MIXED_UB;
         }
+        if (std::strcmp(value, "mixed_ub_parallel") == 0) {
+            std::fprintf(stderr,
+                "[SIMT_LRU_PLAN] backend=mixed_ub_parallel\n");
+            std::fflush(stderr);
+            return LruPlanBackend::MIXED_UB_PARALLEL;
+        }
         std::fprintf(stderr,
             "[SIMT_LRU_PLAN] unknown MF_LRU_COMPACT_PLAN_IMPL=%s; using simt_gm\n",
             value);
@@ -60,16 +67,18 @@ bool IsMixedUbProductionShape(int64_t numReqs, int64_t topk,
     return numReqs > 0 && topk == 2048 && capacity == 4096 && maxToken == 4096;
 }
 
-void LogMixedUbShapeFallbackOnce(int64_t numReqs, int64_t topk,
+void LogMixedUbShapeFallbackOnce(LruPlanBackend backend, int64_t numReqs, int64_t topk,
                                  int64_t capacity, int64_t maxToken)
 {
     static std::atomic<bool> logged{false};
     bool expected = false;
     if (logged.compare_exchange_strong(expected, true)) {
+        const char *backendName = backend == LruPlanBackend::MIXED_UB_PARALLEL ?
+            "mixed_ub_parallel" : "mixed_ub";
         std::fprintf(stderr,
-            "[SIMT_LRU_PLAN_FALLBACK] mixed_ub supports only production shape; "
+            "[SIMT_LRU_PLAN_FALLBACK] %s supports only production shape; "
             "using simt_gm: num_reqs=%lld topk=%lld capacity=%lld max_token=%lld\n",
-            static_cast<long long>(numReqs), static_cast<long long>(topk),
+            backendName, static_cast<long long>(numReqs), static_cast<long long>(topk),
             static_cast<long long>(capacity), static_cast<long long>(maxToken));
         std::fflush(stderr);
     }
@@ -81,7 +90,8 @@ void LaunchMixedUbCompact(
     uint64_t currentSlots, uint64_t missCount, uint64_t missTokens,
     uint64_t missSlots, uint64_t tokenMarkWorkspace,
     uint64_t tokenPosWorkspace, uint64_t epochs, int64_t numReqs,
-    int64_t topk, int64_t capacity, int64_t maxToken, void *stream)
+    int64_t topk, int64_t capacity, int64_t maxToken, void *stream,
+    LruPlanBackend backend)
 {
     // NEEDS_SERVER_CONFIRMATION: validate GM/cache visibility for the same-
     // stream pure-SIMT -> dav-c310 mixed-vector -> pure-SIMT boundaries.
@@ -90,10 +100,17 @@ void LaunchMixedUbCompact(
             reqIds, lastReqIds, stablePrefixLens, slotToToken, lruSlots,
             currentSlots, missCount, missTokens, missSlots, row, topk,
             capacity, maxToken, stream);
-        OffloadOpsLruCompactPlanMixedUb(
-            topkIndices, slotToToken, lruSlots, currentSlots, missCount,
-            missTokens, tokenMarkWorkspace, tokenPosWorkspace, epochs,
-            row, topk, capacity, maxToken, stream);
+        if (backend == LruPlanBackend::MIXED_UB_PARALLEL) {
+            OffloadOpsLruCompactPlanMixedUbParallel(
+                topkIndices, slotToToken, lruSlots, currentSlots, missCount,
+                missTokens, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream);
+        } else {
+            OffloadOpsLruCompactPlanMixedUb(
+                topkIndices, slotToToken, lruSlots, currentSlots, missCount,
+                missTokens, tokenMarkWorkspace, tokenPosWorkspace, epochs,
+                row, topk, capacity, maxToken, stream);
+        }
         OffloadOpsLruCompactAfterMixedPlan(
             slotToToken, lruSlots, currentSlots, missCount, missTokens,
             missSlots, tokenMarkWorkspace, tokenPosWorkspace, row, topk,
@@ -134,17 +151,19 @@ void AccOffloadLruCompact(uint64_t req_ids, uint64_t last_req_ids, uint64_t topk
 
     auto callback = [=]() -> int {
 #ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
-        if (GetLruPlanBackend() == LruPlanBackend::MIXED_UB) {
+        LruPlanBackend planBackend = GetLruPlanBackend();
+        if (planBackend != LruPlanBackend::SIMT_GM) {
             if (IsMixedUbProductionShape(num_reqs, topk, capacity, max_token)) {
                 LaunchMixedUbCompact(
                     req_ids, last_req_ids, topk_indices, stable_prefix_lens,
                     slot_to_token, lru_slots, current_slots, miss_count,
                     miss_tokens, miss_slots, token_mark_workspace,
                     token_pos_workspace, epochs, num_reqs, topk, capacity,
-                    max_token, npuStream);
+                    max_token, npuStream, planBackend);
                 return 0;
             }
-            LogMixedUbShapeFallbackOnce(num_reqs, topk, capacity, max_token);
+            LogMixedUbShapeFallbackOnce(
+                planBackend, num_reqs, topk, capacity, max_token);
         }
 #endif
         OffloadOpsLruCompact(req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,

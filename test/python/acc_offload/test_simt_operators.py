@@ -139,6 +139,92 @@ def phased_lru_compact_model(
     }
 
 
+def tiled_parallel_lru_compact_model(
+    topk, req_id, last_req_id, stable_prefix_len, slot_to_token, lru_slots,
+    max_token, tile_size=128,
+):
+    """CPU model of the deterministic tiled parallel Plan V1."""
+    capacity = len(slot_to_token)
+    if last_req_id != req_id:
+        slot_to_token[:] = [-1] * capacity
+        lru_slots[:] = list(range(capacity))
+        last_req_id = req_id
+
+    stable_prefix_len = min(max(stable_prefix_len, 0), max_token)
+    current_slots = [-1] * len(topk)
+    miss_tokens = [-1] * len(topk)
+    miss_slots = [-1] * len(topk)
+    for slot, token in enumerate(slot_to_token):
+        if 0 <= token < max_token and token >= stable_prefix_len:
+            slot_to_token[slot] = -1
+
+    token_position = {}
+    for pos, token in enumerate(topk):
+        if 0 <= token < max_token and token not in token_position:
+            token_position[token] = pos
+
+    encoded_lru = [-1] * capacity
+    for tile in range(0, capacity, tile_size):
+        tile_end = min(tile + tile_size, capacity)
+        for order in range(tile, tile_end):
+            slot = lru_slots[order]
+            if not 0 <= slot < capacity:
+                continue
+            token = slot_to_token[slot]
+            encoded_lru[order] = -slot - 2 if token in token_position else slot
+
+        # Only the tile's last matching resident writes. Later tiles execute
+        # in order and overwrite it, reproducing the serial last winner.
+        for order in range(tile, tile_end):
+            encoded = encoded_lru[order]
+            if encoded > -2:
+                continue
+            slot = -encoded - 2
+            token = slot_to_token[slot]
+            if not any(
+                encoded_lru[later] <= -2
+                and slot_to_token[-encoded_lru[later] - 2] == token
+                for later in range(order + 1, tile_end)
+            ):
+                current_slots[token_position[token]] = slot
+
+    evictable = []
+    hits = []
+    for tile in range(0, capacity, tile_size):
+        tile_values = encoded_lru[tile:min(tile + tile_size, capacity)]
+        evictable.extend(value for value in tile_values if value >= 0)
+        hits.extend(-value - 2 for value in tile_values if value <= -2)
+
+    miss_positions = []
+    for tile in range(0, len(topk), tile_size):
+        tile_end = min(tile + tile_size, len(topk))
+        for pos in range(tile, tile_end):
+            token = topk[pos]
+            if 0 <= token < max_token and current_slots[pos] < 0:
+                output = len(miss_positions)
+                miss_tokens[output] = token
+                miss_positions.append(pos)
+
+    assign_count = min(len(miss_positions), len(evictable))
+    for miss_idx in range(assign_count):
+        slot = evictable[miss_idx]
+        token = miss_tokens[miss_idx]
+        pos = miss_positions[miss_idx]
+        slot_to_token[slot] = token
+        current_slots[pos] = slot
+        miss_slots[miss_idx] = slot
+    lru_slots[:] = evictable[assign_count:] + miss_slots[:assign_count] + hits
+    return {
+        "last_req_id": last_req_id,
+        "current_slots": current_slots,
+        "miss_count": assign_count,
+        "miss_tokens": miss_tokens[:assign_count],
+        "miss_slots": miss_slots[:assign_count],
+        "slot_to_token": slot_to_token,
+        "lru_slots": lru_slots,
+    }
+
+
 def compute_addrs(miss_count, miss_tokens, miss_slots, block_table, block_size, token_size_k, token_size_v,
                   gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, capacity):
     """Reference for the packed [all K][all V] descriptor layout."""
@@ -288,6 +374,17 @@ def test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates():
             max_token,
         )
         assert actual == expected
+        parallel = tiled_parallel_lru_compact_model(
+            topk,
+            req_id,
+            last_req_id,
+            stable_prefix,
+            resident.copy(),
+            lru.copy(),
+            max_token,
+            tile_size=4,
+        )
+        assert parallel == expected
 
 
 def test_address_generation_is_packed_and_filters_invalid_descriptors():
@@ -429,6 +526,32 @@ def test_mixed_ub_plan_source_contract():
     assert "reinterpret_cast<GM_ADDR>(epoch)" not in mixed
     assert "markBytes, posBytes, epochBytes, row" in mixed
     assert "NEEDS_SERVER_CONFIRMATION" in mixed
+    parallel = mixed.split(
+        "LruCompactPlanUbParallelVf(", maxsplit=1
+    )[1].split("__aicore__ inline void CopyGmToUb", maxsplit=1)[0]
+    assert "InclusiveScanPair128" in mixed
+    assert "asc_syncthreads();" in parallel
+    assert "LRU_MIXED_PARALLEL_SCRATCH_BYTES = 4U * 1024U" in mixed
+    assert "LRU_MIXED_PARALLEL_UB_BYTES == 92U * 1024U" in mixed
+    assert "tile += LRU_MIXED_PARALLEL_TILE" in parallel
+    assert "isLastMatchingHitInTile" in parallel
+    assert "LRU_MIXED_MAX_TOKEN - 1 - hitBase - hitRank" in parallel
+    assert "tokenMark[output] = slot;" in parallel
+    assert "currentSlotsOut[pos] = slot;" in parallel
+    assert "tokenMarkOut[output] = encoded;" in parallel
+    assert "tokenMarkOut[output] = slot;" in parallel
+    assert "missTokensOut[output] = token;" in parallel
+    assert "tokenPosOut[output] = static_cast<int32_t>(pos);" in parallel
+    assert "tokenMarkOut[index] = tokenMark[index];" not in parallel
+    assert "tokenPosOut[index] = tokenPos[index];" not in parallel
+    assert "atomic" not in parallel.lower()
+    assert "HardEvent::V_MTE3" not in parallel
+    assert (
+        'extern "C" __global__ __vector__ void '
+        "OffloadLruCompactPlanMixedUbParallelKernel" in mixed
+    )
+    assert "OffloadOpsLruCompactPlanMixedUbParallel" in mixed
+    assert "1, LRU_MIXED_PARALLEL_UB_BYTES, stream" in mixed
     for ordered_loop in (
         "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",
         "for (uint32_t order = 0; order < LRU_MIXED_CAPACITY; ++order)",
@@ -437,9 +560,12 @@ def test_mixed_ub_plan_source_contract():
 
     assert "MF_LRU_COMPACT_PLAN_IMPL" in host
     assert 'std::strcmp(value, "mixed_ub")' in host
+    assert 'std::strcmp(value, "mixed_ub_parallel")' in host
+    assert '"[SIMT_LRU_PLAN] backend=mixed_ub_parallel\\n"' in host
     assert "IsMixedUbProductionShape" in host
     assert "OffloadOpsLruCompactBeforeMixedPlan" in host
     assert "OffloadOpsLruCompactPlanMixedUb" in host
+    assert "OffloadOpsLruCompactPlanMixedUbParallel" in host
     assert "OffloadOpsLruCompactAfterMixedPlan" in host
     assert "NEEDS_SERVER_CONFIRMATION" in host
     assert "OffloadOpsLruCompactBeforeMixedPlan" in simt
@@ -533,6 +659,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'simt_kernel_library="libmf_hybm_accoffload_kernel_simt.so"' in install
     assert 'mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"' in install
     assert "OffloadOpsLruCompactPlanMixedUb" in install
+    assert "OffloadOpsLruCompactPlanMixedUbParallel" in install
     assert "OffloadOpsLruCompactBeforeMixedPlan" in install
     assert "OffloadOpsLruCompactAfterMixedPlan" in install
     assert "MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN" in install
@@ -541,6 +668,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_double_buffer=false"' in install
     assert 'echo "mixed_ub_output_path=simt_direct_gm"' in install
     assert 'echo "mixed_ub_mte3=false"' in install
+    assert 'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel"' in install
+    assert 'echo "mixed_ub_parallel_payload_bytes=90112"' in install
+    assert 'echo "mixed_ub_parallel_scratch_bytes=4096"' in install
+    assert 'echo "mixed_ub_parallel_dynamic_ub_bytes=94208"' in install
+    assert 'echo "mixed_ub_parallel_threads=128"' in install
+    assert 'echo "mixed_ub_parallel_tile_elements=128"' in install
+    assert 'echo "mixed_ub_parallel_output_path=simt_direct_gm"' in install
+    assert 'echo "mixed_ub_parallel_mte3=false"' in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
     assert "require_device_symbol" in install
     assert "reject_device_symbol" in install
@@ -566,6 +701,9 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "new_production_lru_state" in npu_test
     assert "snapshot_external_lru_state" in npu_test
     assert "PRODUCTION_SIMT_LRU_FRESH_DETERMINISM_PASS" in npu_test
+    assert "MF_A5_SIMT_REPEATS" in npu_test
+    assert "test_lru_compact_production_shape_semantic_matrix" in npu_test
+    assert "Later old-LRU duplicate must win" in npu_test
     for external_state in (
         "last_req_ids",
         "slot_to_token",

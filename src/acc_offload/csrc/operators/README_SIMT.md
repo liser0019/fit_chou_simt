@@ -71,14 +71,22 @@ export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
 
 # Experimental production-shape mixed-vector UB Plan.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
+
+# Experimental deterministic 128-thread mixed-UB Plan.
+export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
 ```
 
-`mixed_ub` is initially gated to `topk=2048`, `capacity=4096`, and
-`max_token=4096`; other shapes log a fallback and use `simt_gm`. It uses one
-contiguous 88 KiB UB workspace, passes one base address to the VF, and does not
-use double buffering.
-Actual Bisheng resource acceptance, cross-library same-stream visibility, A5
-correctness, and performance are all `NEEDS_SERVER_CONFIRMATION`.
+Both mixed backends are gated to `topk=2048`, `capacity=4096`, and
+`max_token=4096`; other shapes log a fallback and use `simt_gm`. The serial
+`mixed_ub` backend uses one contiguous 88 KiB dynamic-UB workspace. The
+`mixed_ub_parallel` candidate keeps the seven payload offsets unchanged and
+adds a 4 KiB scan/control tail, for 92 KiB total dynamic UB. It uses one block
+of 128 lanes, deterministic 128-element tiled scans, and no atomics, double
+buffering, or MTE3.
+
+The serial `mixed_ub` production shape has been built and validated on A5.
+Actual Bisheng acceptance, cross-library same-stream visibility, correctness,
+and performance for `mixed_ub_parallel` are `NEEDS_SERVER_CONFIRMATION`.
 
 For A5 run-package installation, set the architecture explicitly even if the
 container provides `lspci`:

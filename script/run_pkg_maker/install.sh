@@ -538,6 +538,7 @@ function try_install_extend()
     if [ "${selected_kernel_impl}" == "simt_lru" ]; then
         if ! require_device_symbol "${aiv_kernel_library}" OffloadOpsSparseCopy ||
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUb ||
+            ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactPlanMixedUbParallel ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompact ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
             ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompact ||
@@ -684,13 +685,20 @@ function try_install_extend()
         if [ "${selected_kernel_impl}" == "simt_lru" ]; then
             echo "kernel_library_aiv=${aiv_kernel_library}"
             echo "kernel_library_simt=${simt_kernel_library}"
-            echo "lru_plan_backends=simt_gm,mixed_ub"
+            echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel"
             echo "lru_plan_default=simt_gm"
             echo "mixed_ub_payload_bytes=90112"
             echo "mixed_ub_allocation=extern_dynamic_ub"
             echo "mixed_ub_double_buffer=false"
             echo "mixed_ub_output_path=simt_direct_gm"
             echo "mixed_ub_mte3=false"
+            echo "mixed_ub_parallel_payload_bytes=90112"
+            echo "mixed_ub_parallel_scratch_bytes=4096"
+            echo "mixed_ub_parallel_dynamic_ub_bytes=94208"
+            echo "mixed_ub_parallel_threads=128"
+            echo "mixed_ub_parallel_tile_elements=128"
+            echo "mixed_ub_parallel_output_path=simt_direct_gm"
+            echo "mixed_ub_parallel_mte3=false"
         else
             echo "kernel_library=${single_kernel_library}"
         fi
@@ -728,13 +736,20 @@ function try_install_extend()
         for expected_manifest_line in \
             "kernel_library_aiv=${aiv_kernel_library}" \
             "kernel_library_simt=${simt_kernel_library}" \
-            "lru_plan_backends=simt_gm,mixed_ub" \
+            "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel" \
             "lru_plan_default=simt_gm" \
             "mixed_ub_payload_bytes=90112" \
             "mixed_ub_allocation=extern_dynamic_ub" \
             "mixed_ub_double_buffer=false" \
             "mixed_ub_output_path=simt_direct_gm" \
-            "mixed_ub_mte3=false"; do
+            "mixed_ub_mte3=false" \
+            "mixed_ub_parallel_payload_bytes=90112" \
+            "mixed_ub_parallel_scratch_bytes=4096" \
+            "mixed_ub_parallel_dynamic_ub_bytes=94208" \
+            "mixed_ub_parallel_threads=128" \
+            "mixed_ub_parallel_tile_elements=128" \
+            "mixed_ub_parallel_output_path=simt_direct_gm" \
+            "mixed_ub_parallel_mte3=false"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
                 print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
                 exit 1
