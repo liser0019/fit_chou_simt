@@ -387,6 +387,49 @@ def test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates():
         assert parallel == expected
 
 
+def test_parallel_thread_sweep_preserves_cross_tile_semantics():
+    """Every production tile width must preserve the same ordered state."""
+    topk_size = 2048
+    capacity = max_token = 4096
+    for threads in (64, 128, 256, 512, 1024):
+        resident = [-1] * capacity
+        lru = list(range(capacity))
+        duplicate_token = 17
+        # Put equal resident tokens immediately across this specialization's
+        # tile boundary. The later old-LRU entry must win for every width.
+        first_slot = threads - 1
+        second_slot = threads
+        resident[first_slot] = duplicate_token
+        resident[second_slot] = duplicate_token
+        resident[threads + 3] = 21
+        resident[threads + 4] = 4000  # invalidated by stable prefix
+        lru[threads * 2] = -9  # invalid old-LRU entry
+        topk = [duplicate_token, duplicate_token, 21, -1, max_token]
+        topk.extend(range(100, 100 + topk_size - len(topk)))
+
+        expected = lru_compact(
+            topk,
+            req_id=55,
+            last_req_id=55,
+            stable_prefix_len=3500,
+            slot_to_token=resident.copy(),
+            lru_slots=lru.copy(),
+            max_token=max_token,
+        )
+        actual = tiled_parallel_lru_compact_model(
+            topk,
+            req_id=55,
+            last_req_id=55,
+            stable_prefix_len=3500,
+            slot_to_token=resident.copy(),
+            lru_slots=lru.copy(),
+            max_token=max_token,
+            tile_size=threads,
+        )
+        assert actual == expected
+        assert actual["current_slots"][0] == second_slot
+
+
 def test_address_generation_is_packed_and_filters_invalid_descriptors():
     src, dst, sizes, count = compute_addrs(
         miss_count=[2, 2], miss_tokens=[[5, -1], [3, 20]], miss_slots=[[2, 0], [1, 3]],
@@ -480,6 +523,9 @@ def test_mixed_ub_plan_source_contract():
     mixed = (operators / "acc_offload_lru_compact_mixed_ub.cpp").read_text(
         encoding="utf-8"
     )
+    mixed_header = (operators / "acc_offload_lru_compact_mixed_ub.h").read_text(
+        encoding="utf-8"
+    )
     host = (repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp").read_text(
         encoding="utf-8"
     )
@@ -527,19 +573,38 @@ def test_mixed_ub_plan_source_contract():
     assert "markBytes, posBytes, epochBytes, row" in mixed
     assert "NEEDS_SERVER_CONFIRMATION" in mixed
     parallel = mixed.split(
-        "LruCompactPlanUbParallelVf(", maxsplit=1
+        "LruCompactPlanUbParallelBody(", maxsplit=1
     )[1].split("__aicore__ inline void CopyGmToUb", maxsplit=1)[0]
-    assert "InclusiveScanPair128" in mixed
+    assert "template <uint32_t THREADS>" in mixed
+    assert "InclusiveScanPair" in mixed
     assert (
-        "__simt_callee__ __aicore__ inline void InclusiveScanPair128(" in mixed
+        "__simt_callee__ __aicore__ inline void InclusiveScanPair(" in mixed
     )
-    assert (
-        "__simt_vf__ __aicore__ inline void InclusiveScanPair128(" not in mixed
-    )
+    assert "__simt_callee__ __aicore__ inline void LruCompactPlanUbParallelBody(" in mixed
+    for threads in (64, 128, 256, 512, 1024):
+        assert (
+            f"DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf{threads}, "
+            f"{threads})" in mixed
+        )
+        assert f"case {threads}:" in mixed
+        assert f"dim3({threads})" in mixed
+        assert f"ParallelUbLayout<{threads}>::DYNAMIC_UB_BYTES" in mixed
     assert "asc_syncthreads();" in parallel
-    assert "LRU_MIXED_PARALLEL_SCRATCH_BYTES = 4U * 1024U" in mixed
-    assert "LRU_MIXED_PARALLEL_UB_BYTES == 92U * 1024U" in mixed
-    assert "tile += LRU_MIXED_PARALLEL_TILE" in parallel
+    assert "SCAN_RESULT_IN_B = THREADS == 128U || THREADS == 512U" in mixed
+    assert "scanEvictResult[thread] - evictFlag" in parallel
+    assert "REQUIRED_SCRATCH_BYTES" in mixed
+    assert "CONTROL_ELEMENTS_ALIGNED = 8" in mixed
+    for scratch, dynamic in (
+        ("ParallelUbLayout<64>::SCRATCH_BYTES == 4096U", "DYNAMIC_UB_BYTES == 94208U"),
+        ("ParallelUbLayout<128>::SCRATCH_BYTES == 4096U", "DYNAMIC_UB_BYTES == 94208U"),
+        ("ParallelUbLayout<256>::SCRATCH_BYTES == 4128U", "DYNAMIC_UB_BYTES == 94240U"),
+        ("ParallelUbLayout<512>::SCRATCH_BYTES == 8224U", "DYNAMIC_UB_BYTES == 98336U"),
+        ("ParallelUbLayout<1024>::SCRATCH_BYTES == 16416U", "DYNAMIC_UB_BYTES == 106528U"),
+    ):
+        assert scratch in mixed
+        assert dynamic in mixed
+    assert "tile += THREADS" in parallel
+    assert "offset < THREADS" in mixed
     assert "isLastMatchingHitInTile" in parallel
     assert "LRU_MIXED_MAX_TOKEN - 1 - hitBase - hitRank" in parallel
     assert "tokenMark[output] = slot;" in parallel
@@ -557,7 +622,15 @@ def test_mixed_ub_plan_source_contract():
         "OffloadLruCompactPlanMixedUbParallelKernel" in mixed
     )
     assert "OffloadOpsLruCompactPlanMixedUbParallel" in mixed
-    assert "1, LRU_MIXED_PARALLEL_UB_BYTES, stream" in mixed
+    assert "1, dynamicUbBytes, stream" in mixed
+    serial_decl = mixed_header.split(
+        "void OffloadOpsLruCompactPlanMixedUb(", maxsplit=1
+    )[1].split(");", maxsplit=1)[0]
+    parallel_decl = mixed_header.split(
+        "void OffloadOpsLruCompactPlanMixedUbParallel(", maxsplit=1
+    )[1].split(");", maxsplit=1)[0]
+    assert "parallel_threads" not in serial_decl
+    assert "int32_t parallel_threads" in parallel_decl
     for ordered_loop in (
         "for (uint32_t pos = 0; pos < LRU_MIXED_TOPK; ++pos)",
         "for (uint32_t order = 0; order < LRU_MIXED_CAPACITY; ++order)",
@@ -567,7 +640,10 @@ def test_mixed_ub_plan_source_contract():
     assert "MF_LRU_COMPACT_PLAN_IMPL" in host
     assert 'std::strcmp(value, "mixed_ub")' in host
     assert 'std::strcmp(value, "mixed_ub_parallel")' in host
-    assert '"[SIMT_LRU_PLAN] backend=mixed_ub_parallel\\n"' in host
+    assert "MF_LRU_COMPACT_PARALLEL_THREADS" in host
+    assert '"[SIMT_LRU_PLAN] backend=mixed_ub_parallel threads=%d "' in host
+    assert "supported=64,128,256,512,1024" in host
+    assert "GetLruParallelDynamicUbBytes" in host
     assert "IsMixedUbProductionShape" in host
     assert "OffloadOpsLruCompactBeforeMixedPlan" in host
     assert "OffloadOpsLruCompactPlanMixedUb" in host
@@ -676,10 +752,17 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert 'echo "mixed_ub_mte3=false"' in install
     assert 'echo "lru_plan_backends=simt_gm,mixed_ub,mixed_ub_parallel"' in install
     assert 'echo "mixed_ub_parallel_payload_bytes=90112"' in install
-    assert 'echo "mixed_ub_parallel_scratch_bytes=4096"' in install
-    assert 'echo "mixed_ub_parallel_dynamic_ub_bytes=94208"' in install
-    assert 'echo "mixed_ub_parallel_threads=128"' in install
-    assert 'echo "mixed_ub_parallel_tile_elements=128"' in install
+    assert 'echo "mixed_ub_parallel_supported_threads=64,128,256,512,1024"' in install
+    assert 'echo "mixed_ub_parallel_default_threads=128"' in install
+    assert 'echo "mixed_ub_parallel_tile_elements=threads"' in install
+    assert (
+        'echo "mixed_ub_parallel_scratch_bytes_by_threads='
+        '64:4096,128:4096,256:4128,512:8224,1024:16416"' in install
+    )
+    assert (
+        'echo "mixed_ub_parallel_dynamic_ub_bytes_by_threads='
+        '64:94208,128:94208,256:94240,512:98336,1024:106528"' in install
+    )
     assert 'echo "mixed_ub_parallel_output_path=simt_direct_gm"' in install
     assert 'echo "mixed_ub_parallel_mte3=false"' in install
     assert "-Wl,--no-as-needed ${host_kernel_link_args} -Wl,--as-needed" in install
@@ -737,6 +820,7 @@ if __name__ == "__main__":
     test_lru_reset_stable_prefix_and_duplicate_topk()
     test_simt_lru_matches_legacy_aiv_semantics_for_unique_topk()
     test_phased_simt_matches_cpu_aiv_compat_semantics_with_duplicates()
+    test_parallel_thread_sweep_preserves_cross_tile_semantics()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
     test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
     test_production_shape_oracle_is_linear_and_deterministic()

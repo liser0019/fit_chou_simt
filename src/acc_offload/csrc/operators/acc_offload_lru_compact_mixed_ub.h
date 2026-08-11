@@ -34,7 +34,7 @@ void OffloadOpsLruCompactPlanMixedUbParallel(
     uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
     uint64_t token_mark_workspace, uint64_t token_pos_workspace,
     uint64_t epochs, int64_t row, int64_t topk, int64_t capacity,
-    int64_t max_token, void *stream);
+    int64_t max_token, int32_t parallel_threads, void *stream);
 
 void OffloadOpsLruCompactAfterMixedPlan(
     uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots,

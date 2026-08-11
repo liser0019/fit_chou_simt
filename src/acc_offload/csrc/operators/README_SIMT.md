@@ -72,21 +72,38 @@ export MF_LRU_COMPACT_PLAN_IMPL=simt_gm
 # Experimental production-shape mixed-vector UB Plan.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 
-# Experimental deterministic 128-thread mixed-UB Plan.
+# Experimental deterministic thread-sweep mixed-UB Plan.
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
+
+# Optional compile-time-specialized lane count; defaults to the validated 128.
+export MF_LRU_COMPACT_PARALLEL_THREADS=256
 ```
 
 Both mixed backends are gated to `topk=2048`, `capacity=4096`, and
 `max_token=4096`; other shapes log a fallback and use `simt_gm`. The serial
 `mixed_ub` backend uses one contiguous 88 KiB dynamic-UB workspace. The
-`mixed_ub_parallel` candidate keeps the seven payload offsets unchanged and
-adds a 4 KiB scan/control tail, for 92 KiB total dynamic UB. It uses one block
-of 128 lanes, deterministic 128-element tiled scans, and no atomics, double
-buffering, or MTE3.
+`mixed_ub_parallel` keeps the seven payload offsets unchanged and supports
+compile-time-specialized 64, 128, 256, 512, and 1024-lane VFs. The default is
+the validated 128-lane path. Tile width equals lane count; every specialization
+uses the same deterministic tiled scan and no atomics, double buffering, or
+MTE3. Scratch and total dynamic UB are:
 
-The serial `mixed_ub` production shape has been built and validated on A5.
-Actual Bisheng acceptance, cross-library same-stream visibility, correctness,
-and performance for `mixed_ub_parallel` are `NEEDS_SERVER_CONFIRMATION`.
+```text
+threads  scratch bytes  dynamic UB bytes
+64       4096           94208
+128      4096           94208
+256      4128           94240
+512      8224           98336
+1024     16416          106528
+```
+
+Both selectors are cached once per process, so thread sweeps require one
+process per value. An unsupported thread string logs an explicit error and
+uses `simt_gm`; it is never silently changed to another parallel width.
+
+The serial `mixed_ub` and 128-thread `mixed_ub_parallel` production shapes have
+been built and validated on A5. Bisheng acceptance, correctness, and
+performance for 64/256/512/1024 remain `NEEDS_SERVER_CONFIRMATION`.
 
 For A5 run-package installation, set the architecture explicitly even if the
 container provides `lspci`:

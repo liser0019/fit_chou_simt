@@ -34,26 +34,41 @@ constexpr uint32_t MISS_TOKENS_OFFSET = CURRENT_SLOTS_OFFSET + LRU_MIXED_TOPK;
 constexpr uint32_t TOKEN_MARK_OFFSET = MISS_TOKENS_OFFSET + LRU_MIXED_TOPK;
 constexpr uint32_t TOKEN_POS_OFFSET = TOKEN_MARK_OFFSET + LRU_MIXED_MAX_TOKEN;
 constexpr uint32_t WORKSPACE_ELEMENTS = TOKEN_POS_OFFSET + LRU_MIXED_MAX_TOKEN;
-constexpr uint32_t LRU_MIXED_PARALLEL_TILE = LRU_MIXED_SIMT_THREADS;
-constexpr uint32_t LRU_MIXED_PARALLEL_SCRATCH_BYTES = 4U * 1024U;
-constexpr uint32_t LRU_MIXED_PARALLEL_SCRATCH_ELEMENTS =
-    LRU_MIXED_PARALLEL_SCRATCH_BYTES / sizeof(int32_t);
-constexpr uint32_t LRU_MIXED_PARALLEL_UB_BYTES =
-    LRU_MIXED_UB_PAYLOAD_BYTES + LRU_MIXED_PARALLEL_SCRATCH_BYTES;
-constexpr uint32_t SCAN_EVICT_A_OFFSET = WORKSPACE_ELEMENTS;
-constexpr uint32_t SCAN_EVICT_B_OFFSET =
-    SCAN_EVICT_A_OFFSET + LRU_MIXED_PARALLEL_TILE;
-constexpr uint32_t SCAN_HIT_A_OFFSET =
-    SCAN_EVICT_B_OFFSET + LRU_MIXED_PARALLEL_TILE;
-constexpr uint32_t SCAN_HIT_B_OFFSET =
-    SCAN_HIT_A_OFFSET + LRU_MIXED_PARALLEL_TILE;
-constexpr uint32_t SCAN_CONTROL_OFFSET =
-    SCAN_HIT_B_OFFSET + LRU_MIXED_PARALLEL_TILE;
 constexpr uint32_t CONTROL_CURRENT_EPOCH = 0;
 constexpr uint32_t CONTROL_RESET_TOKEN_INDEX = 1;
 constexpr uint32_t CONTROL_EVICTABLE_COUNT = 2;
 constexpr uint32_t CONTROL_HIT_COUNT = 3;
 constexpr uint32_t CONTROL_MISS_COUNT = 4;
+constexpr uint32_t CONTROL_ELEMENTS_ALIGNED = 8;
+
+template <uint32_t THREADS>
+struct ParallelUbLayout {
+    static_assert(THREADS == 64U || THREADS == 128U || THREADS == 256U ||
+                      THREADS == 512U || THREADS == 1024U,
+                  "unsupported parallel Compact thread specialization");
+    static constexpr uint32_t SCAN_EVICT_A_OFFSET = WORKSPACE_ELEMENTS;
+    static constexpr uint32_t SCAN_EVICT_B_OFFSET =
+        SCAN_EVICT_A_OFFSET + THREADS;
+    static constexpr uint32_t SCAN_HIT_A_OFFSET =
+        SCAN_EVICT_B_OFFSET + THREADS;
+    static constexpr uint32_t SCAN_HIT_B_OFFSET =
+        SCAN_HIT_A_OFFSET + THREADS;
+    static constexpr uint32_t SCAN_CONTROL_OFFSET =
+        SCAN_HIT_B_OFFSET + THREADS;
+    // Hillis-Steele ping-pongs once per log2(THREADS) stage.
+    static constexpr bool SCAN_RESULT_IN_B = THREADS == 128U || THREADS == 512U;
+    static constexpr uint32_t SCAN_EVICT_RESULT_OFFSET =
+        SCAN_RESULT_IN_B ? SCAN_EVICT_B_OFFSET : SCAN_EVICT_A_OFFSET;
+    static constexpr uint32_t SCAN_HIT_RESULT_OFFSET =
+        SCAN_RESULT_IN_B ? SCAN_HIT_B_OFFSET : SCAN_HIT_A_OFFSET;
+    static constexpr uint32_t REQUIRED_SCRATCH_BYTES =
+        (4U * THREADS + CONTROL_ELEMENTS_ALIGNED) * sizeof(int32_t);
+    static constexpr uint32_t SCRATCH_BYTES =
+        REQUIRED_SCRATCH_BYTES < 4U * 1024U ? 4U * 1024U :
+                                               REQUIRED_SCRATCH_BYTES;
+    static constexpr uint32_t DYNAMIC_UB_BYTES =
+        LRU_MIXED_UB_PAYLOAD_BYTES + SCRATCH_BYTES;
+};
 
 static_assert(LRU_MIXED_TOPK_BYTES % 32U == 0,
               "mixed Compact Top-K transfer must be 32-byte aligned");
@@ -63,13 +78,21 @@ static_assert(LRU_MIXED_UB_PAYLOAD_BYTES == 88U * 1024U,
               "unexpected mixed Compact UB payload");
 static_assert(WORKSPACE_ELEMENTS * sizeof(int32_t) == LRU_MIXED_UB_PAYLOAD_BYTES,
               "mixed Compact UB offsets do not cover the payload");
-static_assert(LRU_MIXED_PARALLEL_TILE == 128U,
-              "parallel Compact scan is specialized for 128 lanes");
-static_assert(SCAN_CONTROL_OFFSET + 8U <=
-                  WORKSPACE_ELEMENTS + LRU_MIXED_PARALLEL_SCRATCH_ELEMENTS,
-              "parallel Compact scratch exceeds its 4 KiB tail");
-static_assert(LRU_MIXED_PARALLEL_UB_BYTES == 92U * 1024U,
-              "unexpected parallel mixed Compact dynamic UB size");
+static_assert(ParallelUbLayout<64>::SCRATCH_BYTES == 4096U &&
+                  ParallelUbLayout<64>::DYNAMIC_UB_BYTES == 94208U,
+              "unexpected 64-lane mixed Compact UB layout");
+static_assert(ParallelUbLayout<128>::SCRATCH_BYTES == 4096U &&
+                  ParallelUbLayout<128>::DYNAMIC_UB_BYTES == 94208U,
+              "unexpected 128-lane mixed Compact UB layout");
+static_assert(ParallelUbLayout<256>::SCRATCH_BYTES == 4128U &&
+                  ParallelUbLayout<256>::DYNAMIC_UB_BYTES == 94240U,
+              "unexpected 256-lane mixed Compact UB layout");
+static_assert(ParallelUbLayout<512>::SCRATCH_BYTES == 8224U &&
+                  ParallelUbLayout<512>::DYNAMIC_UB_BYTES == 98336U,
+              "unexpected 512-lane mixed Compact UB layout");
+static_assert(ParallelUbLayout<1024>::SCRATCH_BYTES == 16416U &&
+                  ParallelUbLayout<1024>::DYNAMIC_UB_BYTES == 106528U,
+              "unexpected 1024-lane mixed Compact UB layout");
 
 // Keep the production Plan's exact ordering and duplicate semantics. Only
 // logical thread zero executes; launching 128 lanes deliberately does not turn
@@ -177,16 +200,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void LruCompa
 }
 
 // Inclusive Hillis-Steele scan for two independent predicates. Callers place
-// their flags in evictA/hitA before entering. All 128 lanes execute the same
-// seven barriers; the final inclusive values are in evictB/hitB.
-__simt_callee__ __aicore__ inline void InclusiveScanPair128(
+// their flags in evictA/hitA before entering. Every specialization follows the
+// same convergent barrier path. The layout records which ping-pong side holds
+// the final inclusive values for each compile-time lane count.
+template <uint32_t THREADS>
+__simt_callee__ __aicore__ inline void InclusiveScanPair(
     __ubuf__ int32_t *evictA, __ubuf__ int32_t *evictB,
     __ubuf__ int32_t *hitA, __ubuf__ int32_t *hitB,
     uint32_t thread)
 {
     asc_syncthreads();
     bool sourceIsA = true;
-    for (uint32_t offset = 1; offset < LRU_MIXED_PARALLEL_TILE; offset <<= 1) {
+    for (uint32_t offset = 1; offset < THREADS; offset <<= 1) {
         if (sourceIsA) {
             int32_t evict = evictA[thread];
             int32_t hit = hitA[thread];
@@ -213,14 +238,15 @@ __simt_callee__ __aicore__ inline void InclusiveScanPair128(
 
 // Parallel V1 deliberately retains the duplicate-sensitive Top-K index build
 // on thread zero. Large reset, LRU classification/stable compaction, miss
-// compaction, and final contiguous GM publication use all 128 lanes.
-__simt_vf__ __aicore__ LAUNCH_BOUND(LRU_MIXED_SIMT_THREADS) inline void
-LruCompactPlanUbParallelVf(
+// compaction, and direct GM publication use every lane in the specialization.
+template <uint32_t THREADS>
+__simt_callee__ __aicore__ inline void LruCompactPlanUbParallelBody(
     __ubuf__ int32_t *workspace, __gm__ int32_t *currentSlotsOut,
     __gm__ int32_t *missCountOut, __gm__ int32_t *missTokensOut,
     __gm__ int32_t *tokenMarkOut, __gm__ int32_t *tokenPosOut,
     __gm__ int32_t *epochOut)
 {
+    using Layout = ParallelUbLayout<THREADS>;
     uint32_t thread = static_cast<uint32_t>(threadIdx.x);
     __ubuf__ int32_t *topkIndices = workspace + TOPK_OFFSET;
     __ubuf__ int32_t *slotToToken = workspace + SLOT_TO_TOKEN_OFFSET;
@@ -229,11 +255,15 @@ LruCompactPlanUbParallelVf(
     __ubuf__ int32_t *missTokens = workspace + MISS_TOKENS_OFFSET;
     __ubuf__ int32_t *tokenMark = workspace + TOKEN_MARK_OFFSET;
     __ubuf__ int32_t *tokenPos = workspace + TOKEN_POS_OFFSET;
-    __ubuf__ int32_t *scanEvictA = workspace + SCAN_EVICT_A_OFFSET;
-    __ubuf__ int32_t *scanEvictB = workspace + SCAN_EVICT_B_OFFSET;
-    __ubuf__ int32_t *scanHitA = workspace + SCAN_HIT_A_OFFSET;
-    __ubuf__ int32_t *scanHitB = workspace + SCAN_HIT_B_OFFSET;
-    __ubuf__ int32_t *control = workspace + SCAN_CONTROL_OFFSET;
+    __ubuf__ int32_t *scanEvictA = workspace + Layout::SCAN_EVICT_A_OFFSET;
+    __ubuf__ int32_t *scanEvictB = workspace + Layout::SCAN_EVICT_B_OFFSET;
+    __ubuf__ int32_t *scanHitA = workspace + Layout::SCAN_HIT_A_OFFSET;
+    __ubuf__ int32_t *scanHitB = workspace + Layout::SCAN_HIT_B_OFFSET;
+    __ubuf__ int32_t *scanEvictResult =
+        workspace + Layout::SCAN_EVICT_RESULT_OFFSET;
+    __ubuf__ int32_t *scanHitResult =
+        workspace + Layout::SCAN_HIT_RESULT_OFFSET;
+    __ubuf__ int32_t *control = workspace + Layout::SCAN_CONTROL_OFFSET;
 
     if (thread == 0) {
         int32_t previousEpoch = *epochOut;
@@ -254,7 +284,7 @@ LruCompactPlanUbParallelVf(
 
     if (control[CONTROL_RESET_TOKEN_INDEX] != 0) {
         for (uint32_t token = thread; token < LRU_MIXED_MAX_TOKEN;
-             token += LRU_MIXED_SIMT_THREADS) {
+             token += THREADS) {
             tokenMark[token] = 0;
             tokenPos[token] = LRU_INVALID_TOKEN;
         }
@@ -282,7 +312,7 @@ LruCompactPlanUbParallelVf(
     // last matching resident writes currentSlots; later tiles deterministically
     // overwrite earlier ones, reproducing the serial last-resident winner.
     for (uint32_t tile = 0; tile < LRU_MIXED_CAPACITY;
-         tile += LRU_MIXED_PARALLEL_TILE) {
+         tile += THREADS) {
         uint32_t order = tile + thread;
         int32_t slot = lruSlots[order];
         int32_t encoded = LRU_INVALID_TOKEN;
@@ -304,7 +334,7 @@ LruCompactPlanUbParallelVf(
             int32_t token = slotToToken[slot];
             bool isLastMatchingHitInTile = true;
             for (uint32_t later = thread + 1;
-                 later < LRU_MIXED_PARALLEL_TILE; ++later) {
+                 later < THREADS; ++later) {
                 int32_t laterEncoded = lruSlots[tile + later];
                 if (laterEncoded <= -2) {
                     int32_t laterSlot = -laterEncoded - 2;
@@ -326,7 +356,7 @@ LruCompactPlanUbParallelVf(
     // With all hit predicates encoded, tokenMark can now be reused for the
     // stable evictable/front and hit/reverse-tail lists.
     for (uint32_t tile = 0; tile < LRU_MIXED_CAPACITY;
-         tile += LRU_MIXED_PARALLEL_TILE) {
+         tile += THREADS) {
         uint32_t order = tile + thread;
         int32_t encoded = lruSlots[order];
         int32_t evictFlag =
@@ -334,13 +364,13 @@ LruCompactPlanUbParallelVf(
         int32_t hitFlag = encoded <= -2;
         scanEvictA[thread] = evictFlag;
         scanHitA[thread] = hitFlag;
-        InclusiveScanPair128(scanEvictA, scanEvictB, scanHitA, scanHitB,
-                             thread);
+        InclusiveScanPair<THREADS>(scanEvictA, scanEvictB, scanHitA, scanHitB,
+                                   thread);
 
         int32_t evictBase = control[CONTROL_EVICTABLE_COUNT];
         int32_t hitBase = control[CONTROL_HIT_COUNT];
-        int32_t evictRank = scanEvictB[thread] - evictFlag;
-        int32_t hitRank = scanHitB[thread] - hitFlag;
+        int32_t evictRank = scanEvictResult[thread] - evictFlag;
+        int32_t hitRank = scanHitResult[thread] - hitFlag;
         if (evictFlag != 0) {
             int32_t output = evictBase + evictRank;
             tokenMark[output] = encoded;
@@ -354,16 +384,16 @@ LruCompactPlanUbParallelVf(
         }
         if (thread == 0) {
             control[CONTROL_EVICTABLE_COUNT] =
-                evictBase + scanEvictB[LRU_MIXED_PARALLEL_TILE - 1];
+                evictBase + scanEvictResult[THREADS - 1];
             control[CONTROL_HIT_COUNT] =
-                hitBase + scanHitB[LRU_MIXED_PARALLEL_TILE - 1];
+                hitBase + scanHitResult[THREADS - 1];
         }
         asc_syncthreads();
     }
 
     // A one-predicate stable scan reuses the pair scratch with zero hit flags.
     for (uint32_t tile = 0; tile < LRU_MIXED_TOPK;
-         tile += LRU_MIXED_PARALLEL_TILE) {
+         tile += THREADS) {
         uint32_t pos = tile + thread;
         int32_t token = topkIndices[pos];
         int32_t missFlag =
@@ -371,11 +401,11 @@ LruCompactPlanUbParallelVf(
             currentSlots[pos] < 0;
         scanEvictA[thread] = missFlag;
         scanHitA[thread] = 0;
-        InclusiveScanPair128(scanEvictA, scanEvictB, scanHitA, scanHitB,
-                             thread);
+        InclusiveScanPair<THREADS>(scanEvictA, scanEvictB, scanHitA, scanHitB,
+                                   thread);
 
         int32_t missBase = control[CONTROL_MISS_COUNT];
-        int32_t missRank = scanEvictB[thread] - missFlag;
+        int32_t missRank = scanEvictResult[thread] - missFlag;
         if (missFlag != 0) {
             int32_t output = missBase + missRank;
             missTokens[output] = token;
@@ -385,7 +415,7 @@ LruCompactPlanUbParallelVf(
         }
         if (thread == 0) {
             control[CONTROL_MISS_COUNT] =
-                missBase + scanEvictB[LRU_MIXED_PARALLEL_TILE - 1];
+                missBase + scanEvictResult[THREADS - 1];
         }
         asc_syncthreads();
     }
@@ -405,6 +435,26 @@ LruCompactPlanUbParallelVf(
         *epochOut = currentEpoch;
     }
 }
+
+#define DEFINE_LRU_COMPACT_PARALLEL_VF(NAME, THREADS)                               \
+    __simt_vf__ __aicore__ LAUNCH_BOUND(THREADS) inline void NAME(                 \
+        __ubuf__ int32_t *workspace, __gm__ int32_t *currentSlotsOut,              \
+        __gm__ int32_t *missCountOut, __gm__ int32_t *missTokensOut,               \
+        __gm__ int32_t *tokenMarkOut, __gm__ int32_t *tokenPosOut,                 \
+        __gm__ int32_t *epochOut)                                                   \
+    {                                                                                \
+        LruCompactPlanUbParallelBody<THREADS>(                                       \
+            workspace, currentSlotsOut, missCountOut, missTokensOut,                \
+            tokenMarkOut, tokenPosOut, epochOut);                                    \
+    }
+
+DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf64, 64)
+DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf128, 128)
+DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf256, 256)
+DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf512, 512)
+DEFINE_LRU_COMPACT_PARALLEL_VF(LruCompactPlanUbParallelVf1024, 1024)
+
+#undef DEFINE_LRU_COMPACT_PARALLEL_VF
 
 __aicore__ inline void CopyGmToUb(
     __ubuf__ int32_t *destination, __gm__ int32_t *source,
@@ -473,7 +523,8 @@ extern "C" __global__ __vector__ void OffloadLruCompactPlanMixedUbKernel(
 extern "C" __global__ __vector__ void OffloadLruCompactPlanMixedUbParallelKernel(
     GM_ADDR topkIndices, GM_ADDR slotToToken, GM_ADDR lruSlots,
     GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
-    GM_ADDR tokenMark, GM_ADDR tokenPos, GM_ADDR epoch, int64_t row)
+    GM_ADDR tokenMark, GM_ADDR tokenPos, GM_ADDR epoch, int64_t row,
+    uint32_t parallelThreads)
 {
     AscendC::InitSocState();
     constexpr event_t MTE2_V_EVENT = static_cast<event_t>(0);
@@ -511,11 +562,37 @@ extern "C" __global__ __vector__ void OffloadLruCompactPlanMixedUbParallelKernel
     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(MTE2_V_EVENT);
 
-    asc_vf_call<LruCompactPlanUbParallelVf>(
-        dim3(LRU_MIXED_SIMT_THREADS), workspace, currentSlotsRow,
-        missCountRow, missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+    switch (parallelThreads) {
+        case 64:
+            asc_vf_call<LruCompactPlanUbParallelVf64>(
+                dim3(64), workspace, currentSlotsRow, missCountRow,
+                missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+            break;
+        case 128:
+            asc_vf_call<LruCompactPlanUbParallelVf128>(
+                dim3(128), workspace, currentSlotsRow, missCountRow,
+                missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+            break;
+        case 256:
+            asc_vf_call<LruCompactPlanUbParallelVf256>(
+                dim3(256), workspace, currentSlotsRow, missCountRow,
+                missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+            break;
+        case 512:
+            asc_vf_call<LruCompactPlanUbParallelVf512>(
+                dim3(512), workspace, currentSlotsRow, missCountRow,
+                missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+            break;
+        case 1024:
+            asc_vf_call<LruCompactPlanUbParallelVf1024>(
+                dim3(1024), workspace, currentSlotsRow, missCountRow,
+                missTokensRow, tokenMarkRow, tokenPosRow, epochRow);
+            break;
+        default:
+            break;
+    }
 
-    // NEEDS_SERVER_CONFIRMATION: validate the 128-lane barrier contract and
+    // NEEDS_SERVER_CONFIRMATION: validate every specialized barrier contract and
     // visibility of the final coalesced direct-GM stores to same-stream
     // pure-SIMT Assign/Rebuild on CANN 9.1/dav-c310.
 }
@@ -559,7 +636,7 @@ extern "C" void OffloadOpsLruCompactPlanMixedUbParallel(
     uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
     uint64_t token_mark_workspace, uint64_t token_pos_workspace,
     uint64_t epochs, int64_t row, int64_t topk, int64_t capacity,
-    int64_t max_token, void *stream)
+    int64_t max_token, int32_t parallel_threads, void *stream)
 {
     if (row < 0 || topk != LRU_MIXED_TOPK || capacity != LRU_MIXED_CAPACITY ||
         max_token != LRU_MIXED_MAX_TOKEN) {
@@ -575,13 +652,35 @@ extern "C" void OffloadOpsLruCompactPlanMixedUbParallel(
     auto *posBytes = reinterpret_cast<uint8_t *>(posRow);
     auto *epochBytes = reinterpret_cast<uint8_t *>(epoch);
 
+    uint32_t dynamicUbBytes = 0;
+    switch (parallel_threads) {
+        case 64:
+            dynamicUbBytes = ParallelUbLayout<64>::DYNAMIC_UB_BYTES;
+            break;
+        case 128:
+            dynamicUbBytes = ParallelUbLayout<128>::DYNAMIC_UB_BYTES;
+            break;
+        case 256:
+            dynamicUbBytes = ParallelUbLayout<256>::DYNAMIC_UB_BYTES;
+            break;
+        case 512:
+            dynamicUbBytes = ParallelUbLayout<512>::DYNAMIC_UB_BYTES;
+            break;
+        case 1024:
+            dynamicUbBytes = ParallelUbLayout<1024>::DYNAMIC_UB_BYTES;
+            break;
+        default:
+            return;
+    }
+
     OffloadLruCompactPlanMixedUbParallelKernel<<<
-        1, LRU_MIXED_PARALLEL_UB_BYTES, stream>>>(
+        1, dynamicUbBytes, stream>>>(
         reinterpret_cast<GM_ADDR>(topk_indices),
         reinterpret_cast<GM_ADDR>(slot_to_token),
         reinterpret_cast<GM_ADDR>(lru_slots),
         reinterpret_cast<GM_ADDR>(current_slots),
         reinterpret_cast<GM_ADDR>(miss_count),
         reinterpret_cast<GM_ADDR>(miss_tokens),
-        markBytes, posBytes, epochBytes, row);
+        markBytes, posBytes, epochBytes, row,
+        static_cast<uint32_t>(parallel_threads));
 }

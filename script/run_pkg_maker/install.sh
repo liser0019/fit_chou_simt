@@ -693,10 +693,11 @@ function try_install_extend()
             echo "mixed_ub_output_path=simt_direct_gm"
             echo "mixed_ub_mte3=false"
             echo "mixed_ub_parallel_payload_bytes=90112"
-            echo "mixed_ub_parallel_scratch_bytes=4096"
-            echo "mixed_ub_parallel_dynamic_ub_bytes=94208"
-            echo "mixed_ub_parallel_threads=128"
-            echo "mixed_ub_parallel_tile_elements=128"
+            echo "mixed_ub_parallel_supported_threads=64,128,256,512,1024"
+            echo "mixed_ub_parallel_default_threads=128"
+            echo "mixed_ub_parallel_tile_elements=threads"
+            echo "mixed_ub_parallel_scratch_bytes_by_threads=64:4096,128:4096,256:4128,512:8224,1024:16416"
+            echo "mixed_ub_parallel_dynamic_ub_bytes_by_threads=64:94208,128:94208,256:94240,512:98336,1024:106528"
             echo "mixed_ub_parallel_output_path=simt_direct_gm"
             echo "mixed_ub_parallel_mte3=false"
         else
@@ -744,10 +745,11 @@ function try_install_extend()
             "mixed_ub_output_path=simt_direct_gm" \
             "mixed_ub_mte3=false" \
             "mixed_ub_parallel_payload_bytes=90112" \
-            "mixed_ub_parallel_scratch_bytes=4096" \
-            "mixed_ub_parallel_dynamic_ub_bytes=94208" \
-            "mixed_ub_parallel_threads=128" \
-            "mixed_ub_parallel_tile_elements=128" \
+            "mixed_ub_parallel_supported_threads=64,128,256,512,1024" \
+            "mixed_ub_parallel_default_threads=128" \
+            "mixed_ub_parallel_tile_elements=threads" \
+            "mixed_ub_parallel_scratch_bytes_by_threads=64:4096,128:4096,256:4128,512:8224,1024:16416" \
+            "mixed_ub_parallel_dynamic_ub_bytes_by_threads=64:94208,128:94208,256:94240,512:98336,1024:106528" \
             "mixed_ub_parallel_output_path=simt_direct_gm" \
             "mixed_ub_parallel_mte3=false"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then

@@ -30,6 +30,54 @@ enum class LruPlanBackend {
     MIXED_UB_PARALLEL,
 };
 
+int32_t GetLruParallelThreads()
+{
+    // Like the backend selector, cache once per EngineCore process so the hot
+    // row loop never reparses environment strings.
+    static const int32_t threads = []() {
+        const char *value = std::getenv("MF_LRU_COMPACT_PARALLEL_THREADS");
+        if (value == nullptr || std::strcmp(value, "128") == 0) {
+            return 128;
+        }
+        if (std::strcmp(value, "64") == 0) {
+            return 64;
+        }
+        if (std::strcmp(value, "256") == 0) {
+            return 256;
+        }
+        if (std::strcmp(value, "512") == 0) {
+            return 512;
+        }
+        if (std::strcmp(value, "1024") == 0) {
+            return 1024;
+        }
+        std::fprintf(stderr,
+            "[SIMT_LRU_PLAN_ERROR] invalid MF_LRU_COMPACT_PARALLEL_THREADS=%s; "
+            "supported=64,128,256,512,1024; using simt_gm\n",
+            value);
+        std::fflush(stderr);
+        return 0;
+    }();
+    return threads;
+}
+
+int32_t GetLruParallelDynamicUbBytes(int32_t threads)
+{
+    switch (threads) {
+        case 64:
+        case 128:
+            return 94208;
+        case 256:
+            return 94240;
+        case 512:
+            return 98336;
+        case 1024:
+            return 106528;
+        default:
+            return 0;
+    }
+}
+
 LruPlanBackend GetLruPlanBackend()
 {
     // Parse once per EngineCore process; never call getenv in the row hot path.
@@ -47,8 +95,14 @@ LruPlanBackend GetLruPlanBackend()
             return LruPlanBackend::MIXED_UB;
         }
         if (std::strcmp(value, "mixed_ub_parallel") == 0) {
+            int32_t threads = GetLruParallelThreads();
+            if (threads == 0) {
+                return LruPlanBackend::SIMT_GM;
+            }
             std::fprintf(stderr,
-                "[SIMT_LRU_PLAN] backend=mixed_ub_parallel\n");
+                "[SIMT_LRU_PLAN] backend=mixed_ub_parallel threads=%d "
+                "dynamic_ub_bytes=%d\n",
+                threads, GetLruParallelDynamicUbBytes(threads));
             std::fflush(stderr);
             return LruPlanBackend::MIXED_UB_PARALLEL;
         }
@@ -91,7 +145,7 @@ void LaunchMixedUbCompact(
     uint64_t missSlots, uint64_t tokenMarkWorkspace,
     uint64_t tokenPosWorkspace, uint64_t epochs, int64_t numReqs,
     int64_t topk, int64_t capacity, int64_t maxToken, void *stream,
-    LruPlanBackend backend)
+    LruPlanBackend backend, int32_t parallelThreads)
 {
     // NEEDS_SERVER_CONFIRMATION: validate GM/cache visibility for the same-
     // stream pure-SIMT -> dav-c310 mixed-vector -> pure-SIMT boundaries.
@@ -104,7 +158,7 @@ void LaunchMixedUbCompact(
             OffloadOpsLruCompactPlanMixedUbParallel(
                 topkIndices, slotToToken, lruSlots, currentSlots, missCount,
                 missTokens, tokenMarkWorkspace, tokenPosWorkspace, epochs,
-                row, topk, capacity, maxToken, stream);
+                row, topk, capacity, maxToken, parallelThreads, stream);
         } else {
             OffloadOpsLruCompactPlanMixedUb(
                 topkIndices, slotToToken, lruSlots, currentSlots, missCount,
@@ -152,6 +206,8 @@ void AccOffloadLruCompact(uint64_t req_ids, uint64_t last_req_ids, uint64_t topk
     auto callback = [=]() -> int {
 #ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
         LruPlanBackend planBackend = GetLruPlanBackend();
+        int32_t parallelThreads = planBackend == LruPlanBackend::MIXED_UB_PARALLEL ?
+            GetLruParallelThreads() : 128;
         if (planBackend != LruPlanBackend::SIMT_GM) {
             if (IsMixedUbProductionShape(num_reqs, topk, capacity, max_token)) {
                 LaunchMixedUbCompact(
@@ -159,7 +215,7 @@ void AccOffloadLruCompact(uint64_t req_ids, uint64_t last_req_ids, uint64_t topk
                     slot_to_token, lru_slots, current_slots, miss_count,
                     miss_tokens, miss_slots, token_mark_workspace,
                     token_pos_workspace, epochs, num_reqs, topk, capacity,
-                    max_token, npuStream, planBackend);
+                    max_token, npuStream, planBackend, parallelThreads);
                 return 0;
             }
             LogMixedUbShapeFallbackOnce(

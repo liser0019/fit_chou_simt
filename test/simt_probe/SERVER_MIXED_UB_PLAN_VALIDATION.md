@@ -59,23 +59,32 @@ The stable `simt_gm` backend remains the default. Select the candidate with:
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub
 ```
 
-The deterministic parallel V1 is a third, independent backend:
+The deterministic parallel V1 is a third, independent backend. Its lane
+selector is also cached once per process:
 
 ```bash
 export MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel
+export MF_LRU_COMPACT_PARALLEL_THREADS=128  # 64/128/256/512/1024
 ```
 
 Only `topk=2048`, `capacity=4096`, `max_token=4096` enters either mixed
 backend. Other shapes log a fallback and use `simt_gm`.
 
-The parallel V1 leaves the seven 88 KiB payload regions unchanged and appends
-a 4 KiB scan/control tail, so its launch-time dynamic UB is 94208 bytes. One
-128-lane block performs parallel reset, 128-element tiled LRU classification,
-stable predicate scans/scatters, tiled miss generation, and direct GM
-publication. Thread zero retains epoch control, Top-K first-occurrence index
-construction, and scalar finalization. Resident duplicates are deterministic:
-only the last matching hit in a tile writes `current_slots`, and later tiles
-overwrite earlier tiles in old-LRU order, matching the serial last-wins rule.
+The parallel V1 leaves the seven 88 KiB payload regions unchanged. One block
+uses 64, 128, 256, 512, or 1024 lanes, with tile width equal to lane count.
+Thread zero retains epoch control, Top-K first-occurrence index construction,
+and scalar finalization. Resident duplicates are deterministic: only the last
+matching hit in a tile writes `current_slots`, and later tiles overwrite
+earlier tiles in old-LRU order, matching the serial last-wins rule.
+
+```text
+threads  LRU tiles  TopK tiles  scratch bytes  dynamic UB bytes
+64       64         32          4096           94208
+128      32         16          4096           94208
+256      16         8           4128           94240
+512      8          4           8224           98336
+1024     4          2           16416          106528
+```
 
 ## 1. Build and install `simt_lru`
 
@@ -131,10 +140,11 @@ mixed_ub_allocation=extern_dynamic_ub
 mixed_ub_output_path=simt_direct_gm
 mixed_ub_mte3=false
 mixed_ub_parallel_payload_bytes=90112
-mixed_ub_parallel_scratch_bytes=4096
-mixed_ub_parallel_dynamic_ub_bytes=94208
-mixed_ub_parallel_threads=128
-mixed_ub_parallel_tile_elements=128
+mixed_ub_parallel_supported_threads=64,128,256,512,1024
+mixed_ub_parallel_default_threads=128
+mixed_ub_parallel_tile_elements=threads
+mixed_ub_parallel_scratch_bytes_by_threads=64:4096,128:4096,256:4128,512:8224,1024:16416
+mixed_ub_parallel_dynamic_ub_bytes_by_threads=64:94208,128:94208,256:94240,512:98336,1024:106528
 mixed_ub_parallel_output_path=simt_direct_gm
 mixed_ub_parallel_mte3=false
 ```
@@ -162,6 +172,7 @@ python3 test/python/acc_offload/test_simt_operators_npu.py -v \
 MF_RUN_A5_SIMT_TESTS=1 \
 MF_RUN_A5_SIMT_STRESS=1 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
+MF_LRU_COMPACT_PARALLEL_THREADS=128 \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub_parallel.log
 ```
@@ -171,12 +182,28 @@ For `1/2048/4096/4096`, either mixed mode must not print
 state, state continuation, duplicates, invalid tokens, epoch reset, all-hit,
 all-miss, and partial overlap cases.
 
-The parallel candidate must be bitwise compatible with both validated
-backends. Its first server gates are 100 fresh-state repetitions, then 1000
-only after the 100-run test is stable. The critical server questions are the
-128-lane barrier contract and whether same-stream boundaries make direct VF GM
-stores visible to the following pure-SIMT Assign/Rebuild kernels. A mismatch
-must be diagnosed before changing algorithm semantics.
+The 128-lane path is the frozen A5 baseline. For each other value, start a new
+process, require semantic-matrix correctness, then run 100 fresh-state
+repetitions. Only stable candidates proceed to 1000. The critical server
+questions are Bisheng specialization support and each lane count's convergent
+barrier behavior; a mismatch must be diagnosed before changing algorithm
+semantics.
+
+After the package builds, the controlled 100-repeat sweep is:
+
+```bash
+for threads in 64 128 256 512 1024; do
+  MF_RUN_A5_SIMT_TESTS=1 \
+  MF_RUN_A5_SIMT_STRESS=1 \
+  MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
+  MF_LRU_COMPACT_PARALLEL_THREADS="$threads" \
+  python3 test/python/acc_offload/test_simt_operators_npu.py -v \
+    2>&1 | tee "/workspace/logs/lru_plan_parallel_${threads}.log"
+done
+```
+
+Each loop body starts a distinct Python process, which is required because
+both selectors are cached. Stop the sweep immediately after any device error.
 
 For the second gate, rerun only after the 100-repeat matrix is clean:
 
@@ -184,6 +211,7 @@ For the second gate, rerun only after the 100-repeat matrix is clean:
 MF_RUN_A5_SIMT_TESTS=1 \
 MF_A5_SIMT_REPEATS=1000 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_parallel \
+MF_LRU_COMPACT_PARALLEL_THREADS=128 \
 python3 test/python/acc_offload/test_simt_operators_npu.py -v \
   2>&1 | tee /workspace/logs/lru_plan_mixed_ub_parallel_1000.log
 ```
@@ -212,11 +240,12 @@ The already measured production-shape baselines are:
 ```text
 simt_gm:  mean 2.325 ms, max 3.144 ms
 mixed_ub: mean 1.508 ms, max 3.056 ms
+mixed_ub_parallel/128: mean 0.463 ms over 1000 repetitions
 ```
 
 These are whole Compact submit+synchronize measurements, not kernel-only
-profiles. Record the same metric for `mixed_ub_parallel` before making any
-further algorithm or storage changes.
+profiles. Record the same metric in separate processes for 64/256/512/1024;
+do not make any algorithm or storage change during the sweep.
 
 ## 6. Deferred profiler A/B
 
