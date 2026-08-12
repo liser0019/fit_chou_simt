@@ -26,6 +26,7 @@
 #include "kernel_operator.h"
 #include "c_api/asc_simd.h"
 #include "simt_api/asc_simt.h"
+#include "simt_api/device_sync_functions.h"
 #include "simt_api/device_warp_functions.h"
 
 namespace {
@@ -112,25 +113,22 @@ __simt_callee__ __aicore__ inline int32_t WarpExclusiveScan1024(
 
 __simt_callee__ __aicore__ inline void PublishResidentAddressItem(
     int32_t rank, int32_t totalValid, int32_t slot, int32_t blockIndex,
-    int64_t offsetInBlock, __gm__ int64_t *gvasBuffer,
+    int32_t offsetInBlock, int64_t blockBytesK, int64_t blockBytesV,
+    __gm__ int64_t *gvasBuffer,
     __gm__ int64_t *addrBuffer, __gm__ int32_t *sizeBuffer,
-    int32_t blockSize, int32_t tokenSizeBytesK, int32_t tokenSizeBytesV,
-    int64_t gvasKBase, int64_t gvasVBase, int64_t addrKBase,
-    int64_t addrVBase)
+    int32_t tokenSizeBytesK, int32_t tokenSizeBytesV, int64_t gvasKBase,
+    int64_t gvasVBase, int64_t addrKBase, int64_t addrVBase)
 {
-    int64_t blockBytesK =
-        static_cast<int64_t>(blockSize) * tokenSizeBytesK;
-    int64_t blockBytesV =
-        static_cast<int64_t>(blockSize) * tokenSizeBytesV;
     int64_t kPos = rank;
     int64_t vPos = static_cast<int64_t>(totalValid) + rank;
+    int64_t itemOffset = static_cast<int64_t>(offsetInBlock);
 
     gvasBuffer[kPos] =
         gvasKBase + static_cast<int64_t>(blockIndex) * blockBytesK +
-        offsetInBlock * tokenSizeBytesK;
+        itemOffset * tokenSizeBytesK;
     gvasBuffer[vPos] =
         gvasVBase + static_cast<int64_t>(blockIndex) * blockBytesV +
-        offsetInBlock * tokenSizeBytesV;
+        itemOffset * tokenSizeBytesV;
     addrBuffer[kPos] =
         addrKBase + static_cast<int64_t>(slot) * tokenSizeBytesK;
     addrBuffer[vPos] =
@@ -171,30 +169,31 @@ ResidentAddrsParallelVf(
 
     // No lane may return before the scans: even count=0 must converge at every
     // block barrier.  Inactive items simply contribute flag=0.
-    int64_t index0 = thread;
-    int64_t index1 =
-        static_cast<int64_t>(thread) + RESIDENT_ADDRS_THREADS;
+    uint32_t index0 = thread;
+    uint32_t index1 = thread + RESIDENT_ADDRS_THREADS;
     // Keep two independent register records.  The validation code is expanded
     // here (rather than passing scalar references through a SIMT callee) to
     // stay within the Bisheng calling convention already proven by this repo.
     int32_t valid0 = 0;
     int32_t slot0 = 0;
     int32_t blockIndex0 = 0;
-    int64_t offsetInBlock0 = 0;
-    if (index0 < count) {
-        int32_t token0 = missTokens[index0];
-        int32_t candidateSlot0 = missSlots[index0];
-        if (token0 >= 0 && candidateSlot0 >= 0 &&
-            candidateSlot0 < residentCapacity) {
-            int64_t blockId0 = static_cast<int64_t>(token0) / blockSize;
-            if (blockId0 >= 0 && blockId0 < maxNumBlocks) {
-                int32_t candidateBlock0 = blockTable[blockId0];
-                if (candidateBlock0 >= 0) {
+    int32_t offsetInBlock0 = 0;
+    if (index0 < static_cast<uint32_t>(count)) {
+        // Keep token/block-id temporaries inside validation so Bisheng can end
+        // their live ranges before the two scans.  Only compact int32 metadata
+        // survives across both block-wide prefix operations.
+        const int32_t token = missTokens[index0];
+        const int32_t candidateSlot = missSlots[index0];
+        if (token >= 0 && candidateSlot >= 0 &&
+            candidateSlot < residentCapacity) {
+            const int32_t blockId = token / blockSize;
+            if (static_cast<int64_t>(blockId) < maxNumBlocks) {
+                const int32_t candidateBlock = blockTable[blockId];
+                if (candidateBlock >= 0) {
                     valid0 = 1;
-                    slot0 = candidateSlot0;
-                    blockIndex0 = candidateBlock0;
-                    offsetInBlock0 =
-                        static_cast<int64_t>(token0) % blockSize;
+                    slot0 = candidateSlot;
+                    blockIndex0 = candidateBlock;
+                    offsetInBlock0 = token % blockSize;
                 }
             }
         }
@@ -203,21 +202,20 @@ ResidentAddrsParallelVf(
     int32_t valid1 = 0;
     int32_t slot1 = 0;
     int32_t blockIndex1 = 0;
-    int64_t offsetInBlock1 = 0;
-    if (index1 < count) {
-        int32_t token1 = missTokens[index1];
-        int32_t candidateSlot1 = missSlots[index1];
-        if (token1 >= 0 && candidateSlot1 >= 0 &&
-            candidateSlot1 < residentCapacity) {
-            int64_t blockId1 = static_cast<int64_t>(token1) / blockSize;
-            if (blockId1 >= 0 && blockId1 < maxNumBlocks) {
-                int32_t candidateBlock1 = blockTable[blockId1];
-                if (candidateBlock1 >= 0) {
+    int32_t offsetInBlock1 = 0;
+    if (index1 < static_cast<uint32_t>(count)) {
+        const int32_t token = missTokens[index1];
+        const int32_t candidateSlot = missSlots[index1];
+        if (token >= 0 && candidateSlot >= 0 &&
+            candidateSlot < residentCapacity) {
+            const int32_t blockId = token / blockSize;
+            if (static_cast<int64_t>(blockId) < maxNumBlocks) {
+                const int32_t candidateBlock = blockTable[blockId];
+                if (candidateBlock >= 0) {
                     valid1 = 1;
-                    slot1 = candidateSlot1;
-                    blockIndex1 = candidateBlock1;
-                    offsetInBlock1 =
-                        static_cast<int64_t>(token1) % blockSize;
+                    slot1 = candidateSlot;
+                    blockIndex1 = candidateBlock;
+                    offsetInBlock1 = token % blockSize;
                 }
             }
         }
@@ -228,24 +226,36 @@ ResidentAddrsParallelVf(
     int32_t total0 = control[CONTROL_TOTAL];
     int32_t rank1Local = WarpExclusiveScan1024(
         workspace, valid1, thread);
-    int32_t total1 = control[CONTROL_TOTAL];
-    int32_t totalValid = total0 + total1;
+    int32_t totalValid = total0 + control[CONTROL_TOTAL];
     int32_t rank1 = total0 + rank1Local;
 
     if (thread == 0U) {
         *numTokensBuffer = totalValid * 2;
     }
-    if (valid0 != 0) {
-        PublishResidentAddressItem(
-            rank0, totalValid, slot0, blockIndex0, offsetInBlock0,
-            gvasBuffer, addrBuffer, sizeBuffer, blockSize, tokenSizeBytesK,
-            tokenSizeBytesV, gvasKBase, gvasVBase, addrKBase, addrVBase);
-    }
-    if (valid1 != 0) {
-        PublishResidentAddressItem(
-            rank1, totalValid, slot1, blockIndex1, offsetInBlock1,
-            gvasBuffer, addrBuffer, sizeBuffer, blockSize, tokenSizeBytesK,
-            tokenSizeBytesV, gvasKBase, gvasVBase, addrKBase, addrVBase);
+    if (valid0 != 0 || valid1 != 0) {
+        // These values are uniform and needed only for final publication.
+        // Compute them once per publishing lane after both scans instead of
+        // once for each item, and do not keep four full 64-bit addresses live
+        // across the barriers.  No block barrier follows this lane-local
+        // branch, so inactive lanes may safely skip it.
+        const int64_t blockBytesK =
+            static_cast<int64_t>(blockSize) * tokenSizeBytesK;
+        const int64_t blockBytesV =
+            static_cast<int64_t>(blockSize) * tokenSizeBytesV;
+        if (valid0 != 0) {
+            PublishResidentAddressItem(
+                rank0, totalValid, slot0, blockIndex0, offsetInBlock0,
+                blockBytesK, blockBytesV, gvasBuffer, addrBuffer, sizeBuffer,
+                tokenSizeBytesK, tokenSizeBytesV, gvasKBase, gvasVBase,
+                addrKBase, addrVBase);
+        }
+        if (valid1 != 0) {
+            PublishResidentAddressItem(
+                rank1, totalValid, slot1, blockIndex1, offsetInBlock1,
+                blockBytesK, blockBytesV, gvasBuffer, addrBuffer, sizeBuffer,
+                tokenSizeBytesK, tokenSizeBytesV, gvasKBase, gvasVBase,
+                addrKBase, addrVBase);
+        }
     }
 }
 
