@@ -2,12 +2,58 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
 # MemFabric_Hybrid is licensed under Mulan PSL v2.
 
-"""On-device A5 SIMT validation.
+"""A5 真机上的 acc-offload 算子正确性与性能测试。
 
-Run explicitly on an A5 machine after installing the package:
+这不是普通的 CPU 单元测试，而是安装 MemFabric run package 后，在真实
+Ascend950PR/A5 上调用 device kernel 的测试入口。默认不会导入 torch_npu，
+只有显式设置 ``MF_RUN_A5_SIMT_TESTS=1`` 才会访问 NPU，因而开发机也能安全地
+执行本文件并看到全部用例被 skip。
+
+建议按下面的顺序阅读本文件：
+
+1. ``setUpClass``：选择 NPU、初始化 registered-host 内存池，并读取安装包
+   manifest，确认实际运行的是 AIV、SIMT 还是 mixed backend。
+2. ``new_production_lru_state``：构造 production shape
+   ``num_reqs/topk/capacity/max_token = 1/2048/4096/4096`` 的 LRU 状态。
+3. ``run_production_lru``：公共 LRU Compact Python ABI 的集中调用点。
+4. ``new_sparse_kv_pipeline_case``：构造三算子流水线所需的真实 NPU/registered
+   Host 缓冲区、地址表以及可验证的 K/V 数据 pattern。
+5. ``submit_sparse_kv_pipeline``：按同一条当前 NPU stream 异步提交
+   ``LruCompact -> ComputeLruResidentAddrs -> SparseCopy``，中间不读 CPU 标量。
+6. ``assert_sparse_kv_pipeline_result``：在最终 synchronize 后同时核验 descriptor
+   布局和最终 K/V 字节，防止“地址看起来正确但 K/V 或 slot 搬错”。
+7. ``test_lru_*``：LRU 小尺寸语义、production correctness、不同 hit ratio 性能。
+8. ``test_sparse_kv_*``：三算子端到端正确性和两种计时口径。
+9. ``test_resident_addresses`` / ``test_sparse_copy_*``：后两个算子的独立边界测试。
+
+三算子的关键 device-side 数据流是：
+
+``LruCompact``
+    输出 ``miss_count / miss_tokens / miss_slots``
+        ↓（仍在 NPU 上）
+``ComputeLruResidentAddrs``
+    输出 ``[全部K地址][全部V地址]``、size 和偶数 ``task_count=2*miss_count``
+        ↓（仍在 NPU 上）
+``SparseCopy``
+    根据地址表完成 Host↔NPU 或 NPU↔NPU 的真实字节搬运
+        ↓
+``torch.npu.synchronize()`` 后才进行 CPU 断言。
+
+常用运行方式：
+
+.. code-block:: bash
 
     MF_RUN_A5_SIMT_TESTS=1 python3 \
         test/python/acc_offload/test_simt_operators_npu.py -v
+
+    MF_RUN_A5_SIMT_TESTS=1 \
+    MF_RUN_A5_SPARSE_KV_PIPELINE=1 \
+    MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
+    python3 test/python/acc_offload/test_simt_operators_npu.py -v
+
+注意：性能用例中的 state 构造、registered-host 分配和 CPU correctness 检查均不在
+计时区间内。stage 口径每个算子后同步一次；pipeline 口径只在三个算子都提交后
+同步一次，二者回答的问题不同，不能混为同一个性能数字。
 """
 
 import hashlib
@@ -18,10 +64,18 @@ import time
 import unittest
 
 
+# 总开关。不开启时不导入 torch/torch_npu，避免没有 NPU/CANN 的开发机 import 失败。
 RUN_A5_TESTS = os.getenv("MF_RUN_A5_SIMT_TESTS") == "1"
 
 
 def load_installed_kernel_manifest():
+    """读取当前已安装包的 kernel manifest，防止测错 device library。
+
+    ``set_env.sh`` 会设置 ``MEMFABRIC_HYBRID_EXTEND_LIB_PATH``。该目录下的
+    ``acc_offload_kernel_impl.info`` 记录 SparseCopy、LRU、ResidentAddrs 分别使用
+    AIV/SIMT 的哪种实现。测试启动时打印完整内容，服务器日志因此能够证明实际
+    测到的 backend，而不是仅凭环境变量推断。
+    """
     extend_lib_path = os.getenv("MEMFABRIC_HYBRID_EXTEND_LIB_PATH")
     if not extend_lib_path:
         raise RuntimeError(
@@ -39,6 +93,7 @@ def load_installed_kernel_manifest():
         raise RuntimeError(f"invalid or missing kernel mode in {manifest_path}: {values}")
     return manifest_path, values
 
+# 延迟导入：只有真机测试打开时才要求 torch_npu 和安装后的 memfabric_hybrid。
 if RUN_A5_TESTS:
     import torch
     import torch_npu  # noqa: F401
@@ -48,8 +103,11 @@ if RUN_A5_TESTS:
 
 @unittest.skipUnless(RUN_A5_TESTS, "set MF_RUN_A5_SIMT_TESTS=1 on an A5 host")
 class TestA5SimtOperators(unittest.TestCase):
+    """A5 上 acc-offload 三个算子及其组合流水线的测试集合。"""
+
     @classmethod
     def setUpClass(cls):
+        """整个测试类只初始化一次 NPU 和 MemFabric registered-host 内存池。"""
         cls.manifest_path, cls.kernel_manifest = load_installed_kernel_manifest()
         cls.kernel_mode = cls.kernel_manifest["mode"]
         print(
@@ -61,6 +119,8 @@ class TestA5SimtOperators(unittest.TestCase):
         cls.device = torch.device("npu:0")
         config = offload.OffloadConfig()
         config.device_id = 0
+        # correctness pattern 远小于 64 MiB；这里留出充足 registered-host 空间，
+        # 使 Host 内存可以通过 get_device_address() 获得 NPU 可访问的 DVA。
         config.reserve_size = 64 << 20
         config.alloc_size = 64 << 20
         config.world_size = 1
@@ -72,22 +132,35 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        """释放 MemFabric 全局资源，避免影响同进程后续测试。"""
         offload.uninitialize()
 
     def npu_tensor(self, data, dtype):
+        """小型测试数据的快捷构造器，统一放到当前 A5 device。"""
         return torch.tensor(data, dtype=dtype, device=self.device)
 
     def new_production_lru_state(self):
-        """Create a completely independent production-shape input state."""
+        """构造互不共享 storage 的 production-shape fresh/new-request 状态。
+
+        ``last_req_ids=-1`` 而 ``req_ids=20260806``，因此第一次 Compact 必然走
+        new-request/reset path。TopK 是 0..2047，cache 初始为空，所以 2048 个位置
+        都是 miss，并依次分配 slot 0..2047。
+
+        返回 dict 是为了让不同测试能够 clone/覆盖单个 tensor，同时复用统一 ABI。
+        ``token_mark/token_pos/epochs`` 虽在 V2/V3 中主要是内部 workspace/兼容参数，
+        仍按公共 ABI 完整提供。
+        """
         num_reqs, topk, capacity, max_token = 1, 2048, 4096, 4096
         return {
             "num_reqs": num_reqs,
             "topk": topk,
             "capacity": capacity,
             "max_token": max_token,
+            # req_id 不同表示 fresh/new request；相同则表示 steady-state continuation。
             "req_ids": self.npu_tensor([20260806], torch.int64),
             "last_req_ids": self.npu_tensor([-1], torch.int64),
             "topk_indices": torch.arange(topk, dtype=torch.int32).view(1, -1).to(self.device),
+            # stable_prefix=max_token 表示本次不因 prefix 门槛淘汰任何 resident token。
             "stable_prefix": self.npu_tensor([max_token], torch.int32),
             "slot_to_token": torch.full(
                 (num_reqs, capacity), -1, dtype=torch.int32, device=self.device
@@ -111,6 +184,11 @@ class TestA5SimtOperators(unittest.TestCase):
         }
 
     def run_production_lru(self, state):
+        """调用公共 LRU Compact ABI；函数只负责提交，不负责 synchronize。
+
+        不在这里同步非常重要：单算子测试可以在调用后自行同步，而 pipeline 测试
+        可以继续在同一 stream 提交 ResidentAddrs 和 SparseCopy，实现真实异步链。
+        """
         return offload.lru_resident_compact(
             state["req_ids"],
             state["last_req_ids"],
@@ -134,7 +212,11 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def latency_summary(latencies_ms):
-        """Return stable small-sample percentile fields for server A/B logs."""
+        """把毫秒样本汇总为 mean/min/p50/p95/p99/max。
+
+        百分位使用 nearest-rank 风格的离散索引，避免为了测试日志引入 numpy。
+        所有 A/B backend 都经过同一函数，比较口径保持一致。
+        """
         ordered = sorted(latencies_ms)
 
         def percentile(percent):
@@ -152,17 +234,22 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def format_latency_summary(summary):
+        """格式化原有 LRU ``submit+sync`` 性能日志字段。"""
         return " ".join(
             f"{name}_submit_sync_ms={summary[name]:.3f}"
             for name in ("mean", "min", "p50", "p95", "p99", "max")
         )
 
     def new_production_partial_hit_state(self):
-        """Production shape with exactly half resident hits and half misses."""
+        """构造恰好 1024 hit + 1024 miss 的 production normal-path 状态。"""
         return self.new_production_hit_count_state(1024)
 
     def new_production_hit_count_state(self, hit_count):
-        """Production shape with an exact resident-hit prefix."""
+        """构造 TopK 前 ``hit_count`` 个 token 已 resident 的 steady-state 状态。
+
+        将 ``last_req_ids`` 改为当前请求可避免 reset fast path；slot 0..hit_count-1
+        预装相同编号 token，其余 slot 为空。因此 hit/miss 数量能够精确控制。
+        """
         state = self.new_production_lru_state()
         topk = state["topk"]
         capacity = state["capacity"]
@@ -180,6 +267,7 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def format_prefixed_latency_summary(prefix, summary):
+        """为 pipeline 的 lru/addr/copy/pipeline 四组统计增加字段前缀。"""
         return " ".join(
             f"{prefix}_{name}_ms={summary[name]:.3f}"
             for name in ("mean", "min", "p50", "p95", "p99", "max")
@@ -187,7 +275,11 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def sparse_kv_pattern(token_count, token_bytes, salt):
-        """CPU reference with independently recognizable token/byte patterns."""
+        """生成可由 ``token id + byte offset`` 唯一推导的 CPU K/V pattern。
+
+        K 和 V 使用不同 salt，所以即使长度恰好相同，K/V 被互换也会被断言发现。
+        模 251 避免 uint8 周期与常见 256 对齐模式过度重合。
+        """
         tokens = torch.arange(token_count, dtype=torch.int32).view(-1, 1)
         offsets = torch.arange(token_bytes, dtype=torch.int32).view(1, -1)
         return ((tokens * 37 + offsets * 13 + salt) % 251).to(torch.uint8)
@@ -195,7 +287,21 @@ class TestA5SimtOperators(unittest.TestCase):
     def new_sparse_kv_pipeline_case(self, hit_count=None, direction="host_to_npu",
                                     topk_values=None, token_bytes_k=None,
                                     token_bytes_v=None):
-        """Build real Compact -> ResidentAddrs -> SparseCopy device buffers."""
+        """构造一次真实三算子调用所需的所有 tensor 和地址空间。
+
+        参数说明：
+
+        * ``hit_count=None``：fresh/new request，预期 2048 miss；整数则表示已 resident
+          的 TopK 前缀长度，可精确构造 25/50/75/100% hit。
+        * ``direction``：``host_to_npu`` 模拟 reload，``npu_to_host`` 模拟 offload。
+        * ``topk_values``：可注入 duplicate/invalid token，但长度仍必须为 2048，确保
+          mixed V3 不因 shape guard fallback 到别的 backend。
+        * K/V token bytes 默认 32/48，仅用于轻量 correctness；性能测试可通过环境
+          变量设置真实线上值。
+
+        返回的 ``case`` 同时保有实际 buffer 对象和其数值地址。必须保留对象引用，
+        否则 Python GC 后 address descriptor 会变成悬空地址。
+        """
         if direction not in {"host_to_npu", "npu_to_host"}:
             raise ValueError(f"unsupported SparseCopy direction: {direction}")
         if hit_count is None:
@@ -210,6 +316,8 @@ class TestA5SimtOperators(unittest.TestCase):
                 raise ValueError("custom Top-K must preserve the production shape")
             state["topk_indices"].copy_(self.npu_tensor([topk_values], torch.int32))
 
+        # logical token 先通过 block_table 映射到 physical block，再加 block 内偏移。
+        # identity block_table 让 expected address 容易手算，同时仍走真实地址算子。
         block_size = 16
         if token_bytes_k is None:
             token_bytes_k = int(os.getenv("MF_A5_SPARSE_KV_TOKEN_BYTES_K", "32"))
@@ -221,6 +329,8 @@ class TestA5SimtOperators(unittest.TestCase):
         block_table = torch.arange(max_num_blocks, dtype=torch.int32).view(1, -1).to(
             self.device
         )
+        # 每个有效 miss 产生一个 K task 和一个 V task，最坏情况是 2 * topk。
+        # 这些 tensor 全在 NPU 上：后续 SparseCopy 直接消费，不经过 Python 重建。
         task_capacity = 2 * state["topk"]
         gvas_buffer = torch.zeros(task_capacity, dtype=torch.int64, device=self.device)
         addr_buffer = torch.zeros(task_capacity, dtype=torch.int64, device=self.device)
@@ -229,6 +339,8 @@ class TestA5SimtOperators(unittest.TestCase):
 
         source_k_cpu = self.sparse_kv_pattern(state["max_token"], token_bytes_k, 17)
         source_v_cpu = self.sparse_kv_pattern(state["max_token"], token_bytes_v, 109)
+        # 目标 cache 先填充醒目的 sentinel。这样不仅能验证 miss 写对，还能验证
+        # hit/all-hit 路径没有错误覆盖本不该 copy 的 slot。
         sentinel = 0xD3
         initial_dst_k = torch.full(
             (state["capacity"], token_bytes_k), sentinel, dtype=torch.uint8
@@ -237,10 +349,14 @@ class TestA5SimtOperators(unittest.TestCase):
             (state["capacity"], token_bytes_v), sentinel, dtype=torch.uint8
         )
         if initial_hits:
+            # steady-state 的 resident slot 必须预先装入正确 K/V，否则 all-hit 即使
+            # 不发生 copy，最终内容检查也会失败。这里只做测试状态准备，不计时。
             initial_dst_k[:initial_hits].copy_(source_k_cpu[:initial_hits])
             initial_dst_v[:initial_hits].copy_(source_v_cpu[:initial_hits])
 
         if direction == "host_to_npu":
+            # Reload：源数据位于 registered Host。get_device_address() 返回 Host buffer
+            # 对 NPU 可见的 DVA；目的 resident cache 是普通 NPU tensor。
             source_k = offload.empty([source_k_cpu.numel()], dtype=torch.uint8)
             source_v = offload.empty([source_v_cpu.numel()], dtype=torch.uint8)
             source_k.copy_(source_k_cpu.reshape(-1))
@@ -252,6 +368,8 @@ class TestA5SimtOperators(unittest.TestCase):
             destination_k_base = destination_k.data_ptr()
             destination_v_base = destination_v.data_ptr()
         else:
+            # Offload：源 KV 位于 NPU；目的使用 registered Host，并同样通过 DVA
+            # 交给 ResidentAddrs/SparseCopy，绝不能把普通 CPU virtual address 传入。
             source_k = source_k_cpu.reshape(-1).to(self.device)
             source_v = source_v_cpu.reshape(-1).to(self.device)
             destination_k = offload.empty([initial_dst_k.numel()], dtype=torch.uint8)
@@ -263,6 +381,8 @@ class TestA5SimtOperators(unittest.TestCase):
             destination_k_base = int(offload.get_device_address(destination_k))
             destination_v_base = int(offload.get_device_address(destination_v))
 
+        # 性能循环每轮都必须恢复完全相同的 LRU 初态，否则上一轮 miss 会让下一轮
+        # 逐渐变成 all-hit，测到的是 workload 漂移而不是确定的 hit ratio。
         seed_names = (
             "req_ids", "last_req_ids", "topk_indices", "stable_prefix",
             "slot_to_token", "lru_slots", "current_slots", "miss_count",
@@ -297,6 +417,7 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def reset_sparse_kv_pipeline_case(case):
+        """在计时区间外恢复 LRU 和 descriptor 输出，不重新分配大 buffer。"""
         state = case["state"]
         for name, seed in case["state_seed"].items():
             state[name].copy_(seed)
@@ -306,9 +427,15 @@ class TestA5SimtOperators(unittest.TestCase):
         case["task_count"].zero_()
 
     def submit_sparse_kv_lru(self, case):
+        """只提交 LRU Compact；返回值 0 只表示 Host submit 成功。"""
         self.assertEqual(self.run_production_lru(case["state"]), 0)
 
     def submit_sparse_kv_addrs(self, case):
+        """提交 ResidentAddrs，直接读取 LRU 写在 device 上的 miss 元数据。
+
+        输出约定：前 ``N`` 项为 K descriptors，后 ``N`` 项为 V descriptors；
+        ``task_count`` 由 device kernel 写成 ``2*N``。
+        """
         state = case["state"]
         self.assertEqual(
             offload.compute_lru_resident_addrs(
@@ -325,6 +452,7 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def submit_sparse_kv_copy(self, case):
+        """提交 SparseCopy，直接消费 ResidentAddrs 的四个 device 输出。"""
         self.assertEqual(
             offload.sparse_copy(
                 case["gvas_buffer"], case["addr_buffer"], case["size_buffer"],
@@ -334,14 +462,19 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def submit_sparse_kv_pipeline(self, case):
-        # All three wrappers submit to the current NPU stream. The device
-        # miss_count and task_count scalars flow directly to the next kernel.
+        """在当前 NPU stream 上连续异步提交三算子，不插入 Host 同步。
+
+        同一 stream 保证 kernel 顺序：Addr 必须等 LRU 写完 miss tensors，Copy 必须等
+        Addr 写完 descriptors/task_count。这里若加入 CPU tensor 读取或显式同步，就会
+        把本应纯 device-side 的依赖退化成 Host round trip。
+        """
         self.submit_sparse_kv_lru(case)
         self.submit_sparse_kv_addrs(case)
         self.submit_sparse_kv_copy(case)
 
     @staticmethod
     def pipeline_destination_cpu(case, kind):
+        """最终同步后，把 K/V resident cache 统一整理为 ``[slot, bytes]`` CPU 视图。"""
         destination = case[f"destination_{kind}"]
         token_bytes = case[f"token_bytes_{kind}"]
         if destination.device.type == "npu":
@@ -349,7 +482,19 @@ class TestA5SimtOperators(unittest.TestCase):
         return destination.reshape(case["state"]["capacity"], token_bytes)
 
     def assert_sparse_kv_pipeline_result(self, case):
-        """Validate descriptors and the final K/V bytes produced by the chain."""
+        """从 descriptor 和最终字节两个层面验证三算子链。
+
+        第一层验证：
+
+        * task_count 必须严格等于 ``2 * miss_count``；
+        * 地址顺序必须是 ``[all K][all V]``；
+        * 每个 src/dst address 必须对应 LRU 给出的 token/slot；
+        * K/V size 分别正确。
+
+        第二层验证实际 copy 后的 resident cache。对每个 valid TopK，使用 LRU 的
+        ``current_slots[position]`` 找到目标 slot，再与该 token 的 CPU K/V pattern
+        比较。这样可以同时发现 token、slot、K/V 任一映射错误。
+        """
         state = case["state"]
         miss_count = int(state["miss_count"].cpu().item())
         task_count = int(case["task_count"].cpu().item())
@@ -357,6 +502,7 @@ class TestA5SimtOperators(unittest.TestCase):
 
         miss_tokens = state["miss_tokens"][0, :miss_count].cpu().tolist()
         miss_slots = state["miss_slots"][0, :miss_count].cpu().tolist()
+        # ComputeLruResidentAddrs 的 ABI 是先放所有 K，再放所有 V，而不是 K0,V0 交错。
         expected_src = [
             case["source_k_base"] + token * case["token_bytes_k"]
             for token in miss_tokens
@@ -383,6 +529,8 @@ class TestA5SimtOperators(unittest.TestCase):
         current_slots = state["current_slots"][0].cpu().tolist()
         destination_k = self.pipeline_destination_cpu(case, "k")
         destination_v = self.pipeline_destination_cpu(case, "v")
+        # 不只检查 miss：hit slot 也必须保留 prime 时的数据，invalid token 则必须
+        # 保持 current_slot=-1，不能产生越界 descriptor。
         for position, token in enumerate(topk_values):
             slot = current_slots[position]
             if not 0 <= token < state["max_token"]:
@@ -397,12 +545,13 @@ class TestA5SimtOperators(unittest.TestCase):
             ))
 
         if miss_count == 0:
+            # all-hit 时 task_count=0，SparseCopy 应成为真正的 zero-copy no-op。
             self.assertTrue(torch.equal(destination_k, case["initial_dst_k"]))
             self.assertTrue(torch.equal(destination_v, case["initial_dst_v"]))
 
     @staticmethod
     def snapshot_external_lru_state(state):
-        """Copy every externally visible Compact output after NPU sync."""
+        """同步后复制 Compact 的全部业务可见输出，排除仅内部使用的 workspace。"""
         names = (
             "last_req_ids",
             "slot_to_token",
@@ -416,10 +565,20 @@ class TestA5SimtOperators(unittest.TestCase):
 
     @staticmethod
     def external_lru_digest(snapshot):
+        """把外部状态标准化为 SHA256，便于跨进程/backend 对照日志。"""
         payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
+    # ======================================================================
+    # 第一组：LRU Compact 独立正确性与性能
+    # ======================================================================
+
     def test_lru_compact(self):
+        """小尺寸手算用例：同时覆盖 resident hit、miss 分配和稳定 LRU 重排。
+
+        resident 为 ``slot->token=[1,3,5,-1]``，TopK 为 ``[3,6,1]``。
+        token 3/1 命中，token 6 占用 slot 2；最终逐项断言所有外部状态。
+        """
         num_reqs, topk, capacity, max_token = 1, 3, 4, 128
         req_ids = self.npu_tensor([10], torch.int64)
         last_req_ids = self.npu_tensor([10], torch.int64)
@@ -449,6 +608,11 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(lru_slots.cpu().tolist(), [[3, 2, 0, 1]])
 
     def test_lru_compact_production_shape(self):
+        """production fresh-state correctness、确定性及 submit+sync latency。
+
+        每轮重新创建输入/输出/workspace，始终保持 2048 个 miss。若复用上一轮
+        state，第 2..N 轮会变成 all-hit，从而污染 fresh fast-path 的性能数据。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru/simt_all with the production phased Compact")
 
@@ -467,14 +631,11 @@ class TestA5SimtOperators(unittest.TestCase):
         baseline = None
 
         for repeat in range(repeats):
-            # Recreate every input, output, and workspace.  Reusing the prior
-            # result would turn repetitions 2..N into all-hit state transitions
-            # and would not test same-input device determinism.
+            # state 构造在计时开始前；复用上一轮会把 fresh workload 变成 all-hit。
             state = self.new_production_lru_state()
             started = time.perf_counter()
             self.assertEqual(self.run_production_lru(state), 0)
-            # Device execution is asynchronous.  A timeout must be attributed
-            # to this exact invocation before any following test can run.
+            # device 执行是异步的；这里同步既是计时终点，也把异常归属到本次调用。
             torch.npu.synchronize()
             synchronized_latencies_ms.append((time.perf_counter() - started) * 1000.0)
 
@@ -501,7 +662,10 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_production_shape_all_hit_performance(self):
-        """Prime outside the timer, then measure the resident steady state."""
+        """先在计时外 prime cache，再测同一 request 的 steady all-hit 路径。
+
+        每轮断言 ``miss_count=0``，避免实现错误悄悄改变实际 workload。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru with the production phased Compact")
         default_repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
@@ -525,7 +689,11 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_production_shape_partial_hit_performance(self):
-        """Measure reproducible 50% hit/50% miss states at production size."""
+        """测量可重复的 production 50% hit / 50% miss normal path。
+
+        每轮在 timer 外重建 1024 resident + 1024 empty slot，避免上一轮 assignment
+        改变下一轮的 hit ratio；最终状态还必须与第一轮完全一致。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru with the production phased Compact")
         default_repeats = 100 if os.getenv("MF_RUN_A5_SIMT_STRESS") == "1" else 2
@@ -554,7 +722,7 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_production_shape_hit_ratio_performance(self):
-        """Optional 25%/75% steady-state points for V3 bottleneck analysis."""
+        """可选 25%/75% hit 点，用于观察 normal-path latency 随 hit ratio 的变化。"""
         if os.getenv("MF_RUN_A5_SIMT_HIT_RATIO_SWEEP") != "1":
             self.skipTest("set MF_RUN_A5_SIMT_HIT_RATIO_SWEEP=1")
         repeats = int(os.getenv("MF_A5_SIMT_PERF_REPEATS", "100"))
@@ -582,7 +750,11 @@ class TestA5SimtOperators(unittest.TestCase):
             )
 
     def test_lru_compact_v3_stage_profile(self):
-        """Read V3's opt-in device clock stamps from internal workspace."""
+        """读取 V3 可选的 device clock 时间戳，粗分正常路径阶段成本。
+
+        第一次调用在 timer 外 prime 成 all-hit；第二次调用把 8 个 uint64 时间戳写入
+        内部 token_mark workspace，测试输出 7 个相邻阶段的 cycle delta。
+        """
         if os.getenv("MF_LRU_COMPACT_V3_PROFILE") != "1":
             self.skipTest("set MF_LRU_COMPACT_V3_PROFILE=1")
         backend = os.getenv("MF_LRU_COMPACT_PLAN_IMPL", "")
@@ -606,6 +778,11 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_production_shape_all_miss_then_hit(self):
+        """同一 state 连续调用两次，验证第一次全 miss、第二次全 hit 的状态延续。
+
+        该用例能发现 fused kernel 忘记发布 last_req_ids、LRU 或 resident state；
+        单次 fresh correctness 无法发现这类跨调用错误。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru/simt_all with the production phased Compact")
 
@@ -638,7 +815,11 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(second["miss_slots"], [[-1] * topk])
 
     def test_lru_compact_production_shape_reset_fast_path_matrix(self):
-        """Production-gated reset case with duplicate and invalid Top-K."""
+        """production shape 下专测 reset fast path 的 duplicate/invalid 语义。
+
+        ``4,4`` 是两个独立 miss；``-1`` 和 ``max_token`` 无效且不占 slot。
+        valid position 稳定分配，最终 LRU 等于 identity LRU 的确定性旋转。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru with the production phased Compact")
         state = self.new_production_lru_state()
@@ -680,7 +861,11 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_production_shape_semantic_matrix(self):
-        """Exercise mixed backends without falling through their shape gate."""
+        """production shape 综合语义矩阵，避免 mixed backend 因小 shape fallback。
+
+        覆盖 stable-prefix invalidation、TopK first occurrence、重复 resident 的
+        old-LRU last-wins、invalid LRU、稳定 hit/evict 顺序、miss assignment 和 epoch。
+        """
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install simt_lru/simt_all with the production phased Compact")
 
@@ -697,8 +882,8 @@ class TestA5SimtOperators(unittest.TestCase):
         old_lru = list(range(capacity))
         old_lru[-1] = -7  # Preserve the serial invalid-LRU-entry behavior.
 
-        # Small in-test compatibility oracle. It intentionally mirrors public
-        # Reset/Prepare/Plan/Assign/Rebuild semantics rather than device code.
+        # 独立 compatibility oracle 按公开五阶段语义推导，而非照抄 device 并行代码；
+        # 这样能避免 kernel 和测试以同一种错误同时“通过”。
         expected_resident = resident.copy()
         for slot, token in enumerate(expected_resident):
             if 0 <= token < max_token and token >= 3500:
@@ -783,6 +968,7 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_lru_compact_duplicate_compat_semantics(self):
+        """小尺寸回归：reset 后 duplicate TopK 的两个位置仍是两个独立 miss。"""
         if self.kernel_manifest.get("lru_resident_compact") != "simt_phased_linear":
             self.skipTest("install the production phased SIMT Compact")
         num_reqs, topk, capacity, max_token = 1, 2, 2, 32
@@ -830,8 +1016,17 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(miss_slots.cpu().tolist(), [[0, 1]])
         self.assertEqual(slot_to_token.cpu().tolist(), [[4, 4]])
 
+    # ======================================================================
+    # 第二组：LRU -> ResidentAddrs -> SparseCopy 三算子真实流水线
+    # ======================================================================
+
     def test_sparse_kv_three_operator_pipeline(self):
-        """Use each kernel's real device output as the next kernel's input."""
+        """五种 hit ratio × 两个 copy 方向的 production-shape 端到端正确性。
+
+        中间没有 CPU 伪造 descriptor；每个 kernel 的真实 device 输出直接交给下一个。
+        所有 kernel 提交完成后只同步一次，再检查 task_count、地址和最终 K/V 字节。
+        all-hit 特别验证 ``task_count=0`` 时 SparseCopy 是 no-op。
+        """
         if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE") != "1":
             self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE=1")
         if self.kernel_mode != "simt_lru":
@@ -844,6 +1039,7 @@ class TestA5SimtOperators(unittest.TestCase):
             ("hit75", 1536),
             ("all_hit", 2048),
         )
+        # 每个 subTest 都重新创建独立地址空间，便于报错时直接定位方向和 hit ratio。
         for direction in ("host_to_npu", "npu_to_host"):
             for label, hit_count in hit_cases:
                 with self.subTest(direction=direction, workload=label):
@@ -863,7 +1059,11 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_sparse_kv_pipeline_duplicate_and_invalid_topk(self):
-        """Exercise duplicate misses and invalid tokens through the full chain."""
+        """让 duplicate miss 和 invalid token 穿过完整三算子链。
+
+        TopK 前四项为 ``[4,4,-1,4096]``：前两个位置应分别占 slot 0/1，后两个
+        无效且保持 -1。因此有效 miss=2046，最终必须产生 4092 个 K/V task。
+        """
         if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE") != "1":
             self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE=1")
         if self.kernel_mode != "simt_lru":
@@ -893,7 +1093,17 @@ class TestA5SimtOperators(unittest.TestCase):
         )
 
     def test_sparse_kv_pipeline_latency(self):
-        """Report stage-sync and single-final-sync latency for the real chain."""
+        """对真实三算子链同时报告 stage-sync 与 end-to-end 两种性能口径。
+
+        口径 A（stage）：每轮恢复相同初态后，分别测
+        ``LRU+sync``、``Addr+sync``、``Copy+sync``，用于定位瓶颈。
+
+        口径 B（pipeline）：恢复初态后连续提交三个 kernel，只在末尾同步一次，代表
+        真实 stream pipeline。两种口径均排除 state reset、Host buffer 分配和断言。
+
+        日志还输出 miss/task 数以及实际 copy bytes。默认 32B K + 48B V 仅用于轻量
+        correctness；分析带宽时应设置真实 ``MF_A5_SPARSE_KV_TOKEN_BYTES_{K,V}``。
+        """
         if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE_PERF") != "1":
             self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1")
         if self.kernel_mode != "simt_lru":
@@ -926,7 +1136,8 @@ class TestA5SimtOperators(unittest.TestCase):
                 copy_latencies = []
                 for _ in range(repeats):
                     self.reset_sparse_kv_pipeline_case(case)
-                    torch.npu.synchronize()  # Exclude state reset from every stage timer.
+                    # reset 中包含异步 NPU fill/copy，必须在 timer 前同步完成。
+                    torch.npu.synchronize()
 
                     started = time.perf_counter()
                     self.submit_sparse_kv_lru(case)
@@ -957,13 +1168,14 @@ class TestA5SimtOperators(unittest.TestCase):
                     flush=True,
                 )
 
+                # 端到端口径：三个 public API 之间没有 synchronize 或 CPU scalar read。
                 pipeline_latencies = []
                 for _ in range(repeats):
                     self.reset_sparse_kv_pipeline_case(case)
-                    torch.npu.synchronize()  # Exclude state reset from end-to-end timer.
+                    torch.npu.synchronize()  # 先排除测试状态恢复本身。
                     started = time.perf_counter()
                     self.submit_sparse_kv_pipeline(case)
-                    torch.npu.synchronize()  # The only pipeline synchronization.
+                    torch.npu.synchronize()  # 三个算子提交后的唯一 pipeline 同步点。
                     pipeline_latencies.append((time.perf_counter() - started) * 1000.0)
 
                 self.assertEqual(case["task_count"].cpu().tolist(), [task_count])
@@ -979,7 +1191,16 @@ class TestA5SimtOperators(unittest.TestCase):
                     flush=True,
                 )
 
+    # ======================================================================
+    # 第三组：ResidentAddrs 与 SparseCopy 的独立边界/契约测试
+    # ======================================================================
+
     def test_resident_addresses(self):
+        """小尺寸手算 ResidentAddrs 的 K/V 地址、长度和偶数 task_count。
+
+        token=5、block_size=4，因此 block_id=1、block 内 offset=1；block_table[1]=7。
+        断言中的 1232/5464/10016/20032 均由该公式直接推导。
+        """
         miss_count = self.npu_tensor([1], torch.int32)
         miss_tokens = self.npu_tensor([[5, -1]], torch.int32)
         miss_slots = self.npu_tensor([[2, -1]], torch.int32)
@@ -1000,7 +1221,11 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(sizes.cpu().tolist()[:2], [8, 16])
 
     def test_sparse_copy_kv_pair_contract(self):
-        """SparseCopy consumes the even [all K][all V] descriptor layout."""
+        """NPU→NPU smoke：确认 SparseCopy 只接收偶数 ``[all K][all V]`` task。
+
+        四个不同长度覆盖非对齐小块；这里不把奇数 task 当合法输入，因为生产上游
+        ResidentAddrs 永远生成 ``2 * valid_miss_count``。
+        """
         sources = [
             self.npu_tensor(list(range(5)), torch.uint8),
             self.npu_tensor(list(range(8)), torch.uint8),
@@ -1020,6 +1245,12 @@ class TestA5SimtOperators(unittest.TestCase):
             self.assertTrue(torch.equal(source.cpu(), destination.cpu()))
 
     def test_sparse_copy_registered_host_bidirectional_matrix(self):
+        """十种长度在 NPU↔registered Host 两个方向各重复三轮。
+
+        ``offload.empty`` 分配可注册 Host 内存，``get_device_address`` 获得 NPU DVA。
+        `simt_all` 的 scalar LD/ST SparseCopy 已知不能访问 registered Host DVA，故
+        该模式在 launch 前 skip；`simt_lru` 使用验证过的 AIV/DataCopyPad SparseCopy。
+        """
         if self.kernel_mode == "simt_all":
             self.skipTest(
                 "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
@@ -1044,8 +1275,7 @@ class TestA5SimtOperators(unittest.TestCase):
             for host in hosts:
                 host.zero_()
 
-            # One SparseCopy submission covers every requested byte boundary.
-            # synchronize() is deliberately before any CPU-side verification.
+            # 一次 submission 同时覆盖全部长度；先同步再 CPU 比较，避免读取异步结果。
             src_ptrs = self.npu_tensor([source.data_ptr() for source in sources], torch.int64)
             dst_ptrs = self.npu_tensor(host_device_addresses, torch.int64)
             self.assertEqual(
@@ -1073,6 +1303,12 @@ class TestA5SimtOperators(unittest.TestCase):
                     self.assertTrue(torch.equal(destination.cpu(), host))
 
     def test_sparse_copy_registered_host_unaligned_addresses(self):
+        """验证非零起始 offset、非对齐长度以及 copy 区域前后的 guard bytes。
+
+        每个 case 分配 ``offset + size + guard``，只把中间窗口地址交给 SparseCopy。
+        除目标窗口必须逐字节相等外，头尾 guard 必须保持 0，用于发现越界搬运。
+        同一组 case 同时覆盖 NPU→Host 和 Host→NPU。
+        """
         if self.kernel_mode == "simt_all":
             self.skipTest(
                 "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
