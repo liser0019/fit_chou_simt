@@ -158,7 +158,9 @@ identity VF into a disjoint staging tail, then uses `V_MTE3` and five aligned
 UB-to-GM copies. Scalars remain direct GM. This follows the documented
 SIMT-VF-to-SIMD-VF sequencing and does not retry the failed direct
 SIMT-produced-dynamic-UB-to-MTE3 path. Both V3 backends are
-`NEEDS_SERVER_CONFIRMATION` for CANN 9.1 Bisheng compilation and A5 runtime.
+independently selectable. Direct-GM V3 has passed A5 correctness and
+1000-repeat performance runs. The MTE3 publication experiment reached runtime
+but failed output correctness and is not a production candidate.
 
 The serial `mixed_ub` and 128-thread `mixed_ub_parallel` production shapes have
 been built and validated on A5. Bisheng acceptance, correctness, and
@@ -198,9 +200,33 @@ The public C/Python ABI is unchanged. The SIMT LRU implementation reuses
 and `epochs` remain present for compatibility with existing callers.
 
 For `aiv_all` and `simt_lru`, the device test submits the byte sizes
-`1, 7, 8, 31, 32, 33, 128, 257, 1024`
+`1, 7, 8, 31, 32, 33, 128, 257, 1024, 2049`
 as one multi-descriptor batch, repeats it three times in both directions, and
 synchronizes before every comparison.
+
+SparseCopy has a paired K/V descriptor contract, not an arbitrary byte-copy
+list contract. `ComputeLruResidentAddrs` emits descriptors as:
+
+```text
+[K0, K1, ... K(N-1), V0, V1, ... V(N-1)]
+```
+
+and writes `task_count = 2 * total_valid_misses`. The AIV SparseCopy divides
+that count by two and partitions the K and V halves together. Therefore every
+valid production submission has an even task count. Standalone tests also use
+even task counts; an odd count is outside this internal operator contract.
+
+The three-operator device test submits the real chain on one current NPU
+stream:
+
+```text
+LruCompact -> ComputeLruResidentAddrs -> SparseCopy -> one synchronize
+```
+
+Neither `miss_count` nor `task_count` is read by the Host between submissions.
+Enable the correctness chain with `MF_RUN_A5_SPARSE_KV_PIPELINE=1`. Enable the
+stage-sync and single-final-sync latency matrix with
+`MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1`.
 
 True A5/CANN testing established that the two SIMT LRU operators run, but the
 colleague-provided SIMT SparseCopy raises an invalid GM/cross-device access

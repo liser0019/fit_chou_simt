@@ -395,6 +395,52 @@ Keep SparseCopy on AIV/DataCopyPad. Do not use `simt_all` for registered Host
 DVA. Require HTTP 200, a live EngineCore after subsequent requests, and no
 507034/507035.
 
+### SparseCopy K/V-pair contract
+
+`ComputeLruResidentAddrs` packs the descriptors as all K tasks followed by all
+V tasks and produces `task_count = 2 * total_valid_misses`. AIV SparseCopy
+consumes exactly this paired layout (`size_ = task_count / 2`). Odd standalone
+task lists are outside the production contract and must not be used as
+correctness expectations.
+
+A5 has validated even-task NPU-to-NPU, NPU-to-registered-Host,
+registered-Host-to-NPU, and unaligned NPU-to-registered-Host copies. Run the
+real three-operator correctness chain in both directions with:
+
+```bash
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SPARSE_KV_PIPELINE=1 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
+python3 test/python/acc_offload/test_simt_operators_npu.py \
+  TestA5SimtOperators.test_sparse_kv_three_operator_pipeline \
+  TestA5SimtOperators.test_sparse_kv_pipeline_duplicate_and_invalid_topk -v
+```
+
+The tests pass the device `miss_count`, descriptor arrays, and device
+`task_count` directly between kernels. Python does not reconstruct the
+addresses. Cases cover fresh, 25/50/75/100% hit, duplicate Top-K positions,
+invalid Top-K, K/V distinction, slot selection, and zero-copy all-hit.
+
+For the 1000-repeat stage and end-to-end latency matrix:
+
+```bash
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1 \
+MF_A5_SPARSE_KV_PIPELINE_REPEATS=1000 \
+MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
+python3 test/python/acc_offload/test_simt_operators_npu.py \
+  TestA5SimtOperators.test_sparse_kv_pipeline_latency -v \
+  2>&1 | tee /workspace/logs/sparse_kv_pipeline_v3_1000.log
+```
+
+The first timing mode synchronizes after each stage and reports LRU, address,
+and copy latency separately. The end-to-end mode submits all three operations
+and synchronizes only once. State preparation and registered-memory setup are
+outside both timing intervals. Every record includes miss count, even task
+count, and copied bytes. Set
+`MF_A5_SPARSE_KV_PIPELINE_DIRECTIONS=host_to_npu` or `npu_to_host` to restrict
+the default bidirectional matrix.
+
 ## 5. Submit/synchronize performance matrix
 
 The already measured production-shape baselines are:
