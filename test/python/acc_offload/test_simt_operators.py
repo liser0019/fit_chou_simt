@@ -1306,13 +1306,24 @@ def test_resident_addrs_parallel_v1_source_contract():
     assert "RESIDENT_ADDRS_THREADS = 1024" in source
     assert "RESIDENT_ADDRS_WARP_SIZE = 32" in source
     assert "RESIDENT_ADDRS_DYNAMIC_UB_BYTES == 288U" in source
+    assert '#include "simt_api/device_sync_functions.h"' in source
     assert "__simt_callee__ __aicore__ inline int32_t WarpExclusiveScan1024" in source
     assert "asc_shfl_up(" in source and "asc_syncthreads();" in source
     assert "index1" in source and "+ RESIDENT_ADDRS_THREADS" in source
-    assert "int32_t token0 = missTokens[index0]" in source
-    assert "int32_t token1 = missTokens[index1]" in source
+    assert "const int32_t token = missTokens[index0]" in source
+    assert "const int32_t token = missTokens[index1]" in source
     assert source.count("missTokens[index0]") == 1
     assert source.count("missTokens[index1]") == 1
+    assert "int32_t offsetInBlock0 = 0" in source
+    assert "int32_t offsetInBlock1 = 0" in source
+    assert "int64_t offsetInBlock0" not in source
+    assert "int64_t offsetInBlock1" not in source
+    assert "const int64_t blockBytesK" in source
+    assert "const int64_t blockBytesV" in source
+    publish_body = source.split(
+        "inline void PublishResidentAddressItem(", maxsplit=1
+    )[1].split("__simt_vf__", maxsplit=1)[0]
+    assert "blockSize" not in publish_body
     assert "rank1 = total0 + rank1Local" in source
     assert "vPos = static_cast<int64_t>(totalValid) + rank" in source
     assert "totalValid * 2" in source
@@ -1324,9 +1335,20 @@ def test_resident_addrs_parallel_v1_source_contract():
     symbol = "OffloadOpsComputeLruResidentAddrsMixedParallel"
     assert symbol in source and symbol in header and symbol in host
     assert "MF_LRU_RESIDENT_ADDRS_IMPL" in host
+    assert "MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS" in host
     assert 'std::strcmp(value, "mixed_simt_parallel")' in host
     assert "IsResidentAddrsParallelShape" in host
     assert "LogResidentAddrsFallbackOnce" in host
+    assert "mixed resident addrs backend " in host
+    assert "not compiled; using simt_serial" in host
+    assert "numReqs == 1 && topk > 0 && topk <= 2048" in host
+    assert "MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS=1" in install
+    assert "actual_sha256" in (
+        repo / "test/python/acc_offload/test_simt_operators_npu.py"
+    ).read_text(encoding="utf-8")
+    assert "test_resident_addresses_parallel_unsupported_shape_fallback" in (
+        repo / "test/python/acc_offload/test_simt_operators_npu.py"
+    ).read_text(encoding="utf-8")
     for packaging in (build, install):
         assert "acc_offload_lru_resident_addrs_mixed_parallel.cpp" in packaging
         assert symbol in packaging
@@ -1374,6 +1396,7 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "OffloadOpsLruCompactBeforeMixedPlan" in install
     assert "OffloadOpsLruCompactAfterMixedPlan" in install
     assert "MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN" in install
+    assert "MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS" in install
     assert 'echo "mixed_ub_payload_bytes=90112"' in install
     assert 'echo "mixed_ub_allocation=extern_dynamic_ub"' in install
     assert 'echo "mixed_ub_double_buffer=false"' in install

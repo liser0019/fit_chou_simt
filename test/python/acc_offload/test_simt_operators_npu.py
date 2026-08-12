@@ -1405,15 +1405,31 @@ class TestA5SimtOperators(unittest.TestCase):
     def assert_resident_addrs_case(self, case):
         """逐元素比对 oracle，并确认 packed 区域之后的 sentinel 未被写。"""
         expected = self.expected_resident_addrs(case)
-        tasks = int(case["task_count"].cpu().item())
+        actual = self.resident_addrs_actual_payload(case)
+        tasks = actual["task_count"]
         self.assertEqual(tasks, expected["task_count"])
-        self.assertEqual(case["gvas"][:tasks].cpu().tolist(), expected["gvas"])
-        self.assertEqual(case["addrs"][:tasks].cpu().tolist(), expected["addrs"])
-        self.assertEqual(case["sizes"][:tasks].cpu().tolist(), expected["sizes"])
-        self.assertTrue(torch.all(case["gvas"][tasks:] == -101).item())
-        self.assertTrue(torch.all(case["addrs"][tasks:] == -202).item())
-        self.assertTrue(torch.all(case["sizes"][tasks:] == -303).item())
+        self.assertEqual(actual["gvas"][:tasks], expected["gvas"])
+        self.assertEqual(actual["addrs"][:tasks], expected["addrs"])
+        self.assertEqual(actual["sizes"][:tasks], expected["sizes"])
+        self.assertTrue(all(value == -101 for value in actual["gvas"][tasks:]))
+        self.assertTrue(all(value == -202 for value in actual["addrs"][tasks:]))
+        self.assertTrue(all(value == -303 for value in actual["sizes"][tasks:]))
         return expected
+
+    @staticmethod
+    def resident_addrs_actual_payload(case):
+        """返回真实 device 输出，供断言和跨独立进程 digest 共同使用。
+
+        整个 descriptor buffer 都纳入 payload，因此 task_count 之外的 sentinel
+        也会参与 ``actual_sha256``，不仅能证明 packed prefix 相同，也能发现
+        serial/parallel 任一后端对尾部的意外写入。
+        """
+        return {
+            "task_count": int(case["task_count"].cpu().item()),
+            "gvas": case["gvas"].cpu().tolist(),
+            "addrs": case["addrs"].cpu().tolist(),
+            "sizes": case["sizes"].cpu().tolist(),
+        }
 
     def test_resident_addresses_parallel_boundary_matrix(self):
         """跨 warp/tile 边界验证 stable filter、duplicate 和 invalid contract。
@@ -1425,17 +1441,76 @@ class TestA5SimtOperators(unittest.TestCase):
             self.skipTest("set MF_RUN_A5_RESIDENT_ADDRS_MATRIX=1")
         counts = (0, 1, 31, 32, 33, 511, 512, 513, 1023, 1024,
                   1025, 1536, 2047, 2048)
-        digest = hashlib.sha256()
+        oracle_digest = hashlib.sha256()
+        actual_digest = hashlib.sha256()
         for count in counts:
             case = self.new_resident_addrs_matrix_case(count)
             self.submit_resident_addrs_case(case)
             torch.npu.synchronize()
             expected = self.assert_resident_addrs_case(case)
-            digest.update(json.dumps(expected, sort_keys=True).encode("utf-8"))
+            actual = self.resident_addrs_actual_payload(case)
+            oracle_digest.update(json.dumps(
+                expected, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8"))
+            actual_digest.update(json.dumps(
+                actual, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8"))
         print(
             "RESIDENT_ADDRS_BOUNDARY_MATRIX_PASS "
             f"backend={os.getenv('MF_LRU_RESIDENT_ADDRS_IMPL', 'simt_serial')} "
-            f"cases={len(counts)} oracle_sha256={digest.hexdigest()}",
+            f"cases={len(counts)} "
+            f"oracle_sha256={oracle_digest.hexdigest()} "
+            f"actual_sha256={actual_digest.hexdigest()}",
+            flush=True,
+        )
+
+    def test_resident_addresses_parallel_unsupported_shape_fallback(self):
+        """``num_reqs=2`` 必须安全 fallback，并保留 serial 跨 row 布局。
+
+        selector 在进程内缓存，因此该用例只在显式选择 mixed backend 的独立
+        A5 进程中运行。它不把日志当 correctness oracle，而是逐元素验证 fallback
+        后的全局 stable ``[all K][all V]`` descriptor 和尾部 sentinel。
+        """
+        if os.getenv("MF_RUN_A5_RESIDENT_ADDRS_FALLBACK") != "1":
+            self.skipTest("set MF_RUN_A5_RESIDENT_ADDRS_FALLBACK=1")
+        self.assertEqual(
+            os.getenv("MF_LRU_RESIDENT_ADDRS_IMPL"), "mixed_simt_parallel"
+        )
+
+        miss_count = self.npu_tensor([2, 2], torch.int32)
+        miss_tokens = self.npu_tensor([[5, -1], [9, 6]], torch.int32)
+        miss_slots = self.npu_tensor([[2, -1], [1, 3]], torch.int32)
+        block_table = self.npu_tensor(
+            [[4, 7, 0, 0], [3, 1, 6, 2]], torch.int32
+        )
+        gvas = torch.full((8,), -101, dtype=torch.int64, device=self.device)
+        addrs = torch.full((8,), -202, dtype=torch.int64, device=self.device)
+        sizes = torch.full((8,), -303, dtype=torch.int32, device=self.device)
+        task_count = self.npu_tensor([-1], torch.int32)
+
+        self.assertEqual(offload.compute_lru_resident_addrs(
+            miss_count, miss_tokens, miss_slots, block_table,
+            gvas, addrs, sizes, task_count,
+            4, 8, 16, 1000, 5000, 10000, 20000,
+            4, 2, 2, 4, self.device,
+        ), 0)
+        torch.npu.synchronize()
+
+        self.assertEqual(task_count.cpu().tolist(), [6])
+        self.assertEqual(
+            gvas.cpu().tolist(),
+            [1232, 1200, 1048, 5464, 5400, 5096, -101, -101],
+        )
+        self.assertEqual(
+            addrs.cpu().tolist(),
+            [10016, 10040, 10056, 20032, 20080, 20112, -202, -202],
+        )
+        self.assertEqual(
+            sizes.cpu().tolist(), [8, 8, 8, 16, 16, 16, -303, -303]
+        )
+        print(
+            "RESIDENT_ADDRS_UNSUPPORTED_SHAPE_FALLBACK_PASS "
+            "backend=mixed_simt_parallel num_reqs=2 fallback=simt_serial",
             flush=True,
         )
 

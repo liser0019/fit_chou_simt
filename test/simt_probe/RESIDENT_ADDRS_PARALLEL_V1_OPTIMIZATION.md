@@ -63,6 +63,30 @@ lane）经过完全相同的 barrier 路径，VF 内不存在 early return。
 
 ## 5. 本地验证
 
+### Pre-A5 hardening
+
+在不修改 1024-lane/two-tile/warp-prefix 数学结构的前提下，V1.1 做了以下
+源码级加固：
+
+1. `offset_in_block` 的跨 scan metadata 从 `int64_t` 收窄为 `int32_t`，仅在
+   最终地址计算时提升为 64 位；
+2. token、slot、block id 和 block-table candidate 都限制在各 item 的 validation
+   作用域内，缩短其静态 live range；
+3. 不提前保存四个 64-bit 完整地址，仍只让紧凑 metadata 跨越两次 scan；
+4. `blockBytesK/V` 从每次 item publication 计算调整为两次 publication 共用；
+5. 显式包含 `simt_api/device_sync_functions.h`，不依赖传递 include 声明 barrier；
+6. 新增 `actual_sha256`，它 hash 同步后的真实 device task count、完整 descriptor
+   buffer 和 sentinel tail；原 `oracle_sha256` 继续只表示 CPU oracle；
+7. 新增 `num_reqs=2` unsupported-shape 真机用例，逐元素验证 mixed selector
+   fallback 到 serial 后的跨 row `[all K][all V]` 结果；
+8. mixed ResidentAddrs 改由独立
+   `MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS` capability 控制，不再借用 LRU 的
+   `MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN`。
+
+这些修改只减少源码层面的 scalar 宽度、live range 和重复 uniform 算术；没有
+Bisheng 寄存器分配报告前，不能声称 register 数量、spill 或 latency 已改善。
+它们属于静态加固，不是新的 A5 性能结果。
+
 已完成：
 
 ```text
@@ -71,7 +95,7 @@ boundary counts 0/1/31/32/33/.../2048 model: PASS
 source-contract: PASS
 Python syntax: PASS
 shell syntax: PASS
-NPU test discovery: 20 tests, skipped without A5 as expected
+NPU test discovery: tests skipped without A5 as expected
 git diff --check: PASS
 ```
 
@@ -90,12 +114,16 @@ performance
 ## 6. A5 验证顺序
 
 1. build/install，检查两个 device library 的精确 symbols；
-2. `simt_serial` boundary matrix；
-3. 新进程运行 `mixed_simt_parallel` boundary matrix，并比较相同
-   `oracle_sha256`；
-4. production 三算子两个方向 correctness；
-5. isolated 0/512/1024/1536/2048 miss、1000-repeat A/B；
-6. 真实 K=1024B、V=128B 三算子 pipeline 1000-repeat。
+2. `mixed_simt_parallel` 分别运行 count=0/1/2048 smoke；
+3. `simt_serial` boundary matrix；
+4. 新进程运行 `mixed_simt_parallel` boundary matrix；两个进程除了各自逐元素
+   对 CPU oracle 断言，还必须比较相同 `actual_sha256`；
+5. `num_reqs=2` unsupported-shape fallback；
+6. isolated 0/512/1024/1536/2048 miss、20-repeat A/B；
+7. 前述稳定后再跑 isolated 1000-repeat A/B；
+8. production 三算子两个方向 correctness 与 20 repeats；
+9. 三算子 1000 repeats；
+10. vLLM E2E regression。
 
 如果出现 507034/507035、timeout 或 invalid GM，应停止压力测试并保存首个失败
 日志；fallback 结果不得作为新 backend 性能。
