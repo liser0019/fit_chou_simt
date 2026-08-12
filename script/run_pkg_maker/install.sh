@@ -600,15 +600,17 @@ function try_install_extend()
     fi
 
     host_mixed_plan_flag=""
+    host_mixed_resident_addrs_flag=""
     if [ "${selected_kernel_impl}" == "simt_lru" ]; then
         host_mixed_plan_flag="-DMF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN=1"
+        host_mixed_resident_addrs_flag="-DMF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS=1"
     fi
 
     g++ -c -fPIC -std=c++17 -O3 -fstack-protector-strong \
         -Wno-unused-parameter -Wno-unused-function -Wunused-value -Wcast-align \
         -Wcast-qual -Wwrite-strings -Wsign-compare -Wextra \
         -fvisibility-inlines-hidden -ftrapv \
-        ${abi_flag} ${host_mixed_plan_flag} \
+        ${abi_flag} ${host_mixed_plan_flag} ${host_mixed_resident_addrs_flag} \
         -isystem ${ascend_home}/include \
         -isystem ${ascend_home}/include/experiment/runtime/runtime/ \
         -isystem ${torch_dir}/include \

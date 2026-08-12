@@ -24,9 +24,14 @@
 #include "acc_offload_lru_compact_fused_ub.h"
 #include "acc_offload_lru_compact_fused_ub_v2.h"
 #include "acc_offload_lru_compact_mixed_ub.h"
+#endif
+
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS
 #include "acc_offload_lru_resident_addrs_mixed_parallel.h"
+#endif
 
 namespace {
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
 enum class LruPlanBackend {
     SIMT_GM,
     MIXED_UB,
@@ -37,6 +42,7 @@ enum class LruPlanBackend {
     MIXED_UB_FUSED_V3,
     MIXED_UB_FUSED_V3_MTE3,
 };
+#endif
 
 enum class ResidentAddrsBackend {
     SIMT_SERIAL,
@@ -56,6 +62,7 @@ ResidentAddrsBackend GetResidentAddrsBackend()
             return ResidentAddrsBackend::SIMT_SERIAL;
         }
         if (std::strcmp(value, "mixed_simt_parallel") == 0) {
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS
             std::fprintf(stderr,
                 "[RESIDENT_ADDRS_IMPL] backend=mixed_simt_parallel "
                 "threads=1024 warp_size=32 warp_count=32 "
@@ -63,6 +70,13 @@ ResidentAddrsBackend GetResidentAddrsBackend()
                 "dynamic_ub_bytes=288\n");
             std::fflush(stderr);
             return ResidentAddrsBackend::MIXED_SIMT_PARALLEL;
+#else
+            std::fprintf(stderr,
+                "[RESIDENT_ADDRS_FALLBACK] mixed resident addrs backend "
+                "not compiled; using simt_serial\n");
+            std::fflush(stderr);
+            return ResidentAddrsBackend::SIMT_SERIAL;
+#endif
         }
         std::fprintf(stderr,
             "[RESIDENT_ADDRS_ERROR] unknown MF_LRU_RESIDENT_ADDRS_IMPL=%s; "
@@ -73,6 +87,7 @@ ResidentAddrsBackend GetResidentAddrsBackend()
     return backend;
 }
 
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS
 bool IsResidentAddrsParallelShape(int64_t numReqs, int64_t topk)
 {
     return numReqs == 1 && topk > 0 && topk <= 2048;
@@ -91,7 +106,9 @@ void LogResidentAddrsFallbackOnce(int64_t numReqs, int64_t topk)
         std::fflush(stderr);
     }
 }
+#endif
 
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
 uint32_t GetLruV3ProfileEnabled()
 {
     static const uint32_t enabled = []() {
@@ -346,8 +363,8 @@ void LaunchMixedUbCompact(
             capacity, maxToken, stream);
     }
 }
-} // namespace
 #endif
+} // namespace
 
 extern "C" {
 void AccOffloadSparseCopy(uint64_t *srcPtrs, uint64_t *dstPtrs, uint32_t *lenPtrs, uint32_t *sizePtr, uint8_t devIdx)
@@ -421,7 +438,7 @@ void AccOffloadComputeLruResidentAddrs(uint64_t miss_count, uint64_t miss_tokens
     void *npuStream = stream.stream(false);
 
     auto callback = [=]() -> int {
-#ifdef MF_ACC_OFFLOAD_HAS_MIXED_UB_PLAN
+#ifdef MF_ACC_OFFLOAD_HAS_MIXED_RESIDENT_ADDRS
         if (GetResidentAddrsBackend() ==
             ResidentAddrsBackend::MIXED_SIMT_PARALLEL) {
             if (IsResidentAddrsParallelShape(num_reqs, topk)) {
@@ -435,6 +452,14 @@ void AccOffloadComputeLruResidentAddrs(uint64_t miss_count, uint64_t miss_tokens
                 return 0;
             }
             LogResidentAddrsFallbackOnce(num_reqs, topk);
+        }
+#else
+        // Parse the selector even in builds without the mixed symbol so an
+        // explicit mixed request reports a safe fallback instead of silently
+        // behaving like simt_serial.  With no selector, preserve the quiet
+        // legacy path in aiv_all/simt_all packages.
+        if (std::getenv("MF_LRU_RESIDENT_ADDRS_IMPL") != nullptr) {
+            (void)GetResidentAddrsBackend();
         }
 #endif
         OffloadOpsComputeLruResidentAddrs(miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
