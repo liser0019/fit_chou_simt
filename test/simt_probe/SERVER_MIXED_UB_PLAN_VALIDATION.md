@@ -413,6 +413,7 @@ MF_RUN_A5_SPARSE_KV_PIPELINE=1 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
 python3 test/python/acc_offload/test_simt_operators_npu.py \
   TestA5SimtOperators.test_sparse_kv_three_operator_pipeline \
+  TestA5SimtOperators.test_sparse_kv_pipeline_shuffled_state \
   TestA5SimtOperators.test_sparse_kv_pipeline_duplicate_and_invalid_topk -v
 ```
 
@@ -421,11 +422,16 @@ The tests pass the device `miss_count`, descriptor arrays, and device
 addresses. Cases cover fresh, 25/50/75/100% hit, duplicate Top-K positions,
 invalid Top-K, K/V distinction, slot selection, and zero-copy all-hit.
 
+The shuffled case uses fixed seed `20260812`, shuffled Top-K, 1024 resident
+tokens in non-prefix slots, and a shuffled old LRU. It must report 1024 misses
+and 2048 paired copy tasks in both directions.
+
 For the 1000-repeat stage and end-to-end latency matrix:
 
 ```bash
 MF_RUN_A5_SIMT_TESTS=1 \
 MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1 \
+MF_A5_SPARSE_KV_PIPELINE_WARMUP=10 \
 MF_A5_SPARSE_KV_PIPELINE_REPEATS=1000 \
 MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3 \
 python3 test/python/acc_offload/test_simt_operators_npu.py \
@@ -443,6 +449,68 @@ lightweight correctness. Set `MF_A5_SPARSE_KV_TOKEN_BYTES_K` and
 bandwidth conclusions. Set
 `MF_A5_SPARSE_KV_PIPELINE_DIRECTIONS=host_to_npu` or `npu_to_host` to restrict
 the default bidirectional matrix.
+
+Each workload additionally prints `SPARSE_KV_PIPELINE_TIMING_COMPARISON` with:
+
+```text
+stage_sync_sum_mean_ms
+pipeline_mean_ms
+pipeline_minus_stage_sync_sum_ms
+```
+
+The first value is the sum of three separate submit+synchronize diagnostics.
+It is not a device-only stage estimate, so the delta must not be labelled as
+kernel execution overhead. It quantifies the observed difference between
+three independent synchronization boundaries and the real one-final-sync
+pipeline timing policy.
+
+### Host/device synchronization audit
+
+The current source path is fully device-side between the three submissions:
+
+1. `mf_acc_offload.py::lru_resident_compact` forwards tensor `data_ptr()` values;
+   it does not call `.cpu()`, `.item()`, or synchronize.
+2. `acc_offload_operators_launch.cpp::AccOffloadLruCompact` obtains
+   `c10_npu::getCurrentNPUStream(devIdx)` and submits Compact through
+   `RunOpApiV2`.
+3. `mf_acc_offload.py::compute_lru_resident_addrs` forwards the device
+   `miss_count/miss_tokens/miss_slots` storage directly. The C++ launcher uses
+   the same current stream.
+4. `OffloadComputeLruResidentAddrsSimtOps` writes descriptor arrays and
+   `num_tokens_buffer` on device. No Host code reads the count.
+5. `mf_acc_offload.py::sparse_copy` forwards those four device buffers. The AIV
+   SparseCopy kernel reads `task_count` from GM in `OffloadSparseCopyKernel::Init`.
+6. `AccOffloadSparseCopy` again submits on the same current NPU stream. Stream
+   ordering supplies LRU-to-Addr and Addr-to-Copy dependencies; this path adds
+   no explicit event or intermediate synchronize.
+
+Registered Host buffers are registered during setup, and
+`get_device_address()` produces the DVA placed into descriptors. SparseCopy's
+AIV/DataCopyPad kernel accesses that DVA directly. The audited submission path
+contains no per-task Host callback or D2H scalar round trip. `RunOpApiV2` still
+contributes normal framework dispatch cost; only A5 timing/profiling can
+quantify any implicit runtime overhead beyond the explicit source path.
+
+### vLLM regression checklist
+
+The A5 V3 integration milestone has observed all of the following in one
+successful request log:
+
+```text
+Sparse KV offload registered layers
+host_pool_mapping kind=halHostRegister_dva
+sparse_copy_d2h
+lru_resident_compact
+compute_lru_resident_addrs
+sparse_copy_h2d
+[SIMT_LRU_FUSED_V3] backend=mixed_ub_fused_v3
+POST /v1/completions 200 OK
+```
+
+Archive the log and require no `SIMT_LRU_PLAN_FALLBACK` before declaring an E2E
+regression pass. This checklist proves routing and stability, not language
+quality or throughput; deterministic output parity and full vLLM performance
+remain separate measurements.
 
 ## 5. Submit/synchronize performance matrix
 

@@ -232,6 +232,15 @@ stage-sync and single-final-sync latency matrix with
 actual workload sizes for copy-bandwidth measurements; every result prints
 both sizes and the resulting total bytes.
 
+The correctness matrix also includes a fixed-seed production case with shuffled
+Top-K order, sparse resident slots, and a non-identity LRU permutation. This
+prevents the integration test from passing merely because token, slot, and LRU
+indices happen to be identical. The performance runner supports an untimed
+warmup through `MF_A5_SPARSE_KV_PIPELINE_WARMUP` and reports both the sum of
+three diagnostic submit+synchronize means and the real one-final-sync pipeline
+mean. Their delta is a timing-policy comparison, not a pure device-overhead
+measurement, because the diagnostic sum includes three separate synchronizes.
+
 True A5/CANN testing established that the two SIMT LRU operators run, but the
 colleague-provided SIMT SparseCopy raises an invalid GM/cross-device access
 when scalar LD/ST targets registered Host DVA. Therefore `simt_all` is retained
