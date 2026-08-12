@@ -635,13 +635,84 @@ def test_address_generation_is_packed_and_filters_invalid_descriptors():
     assert count == 4
 
 
-def test_sparse_copy_handles_odd_task_count_and_unaligned_ranges():
-    memory = bytearray(range(64))
+def test_sparse_kv_three_operator_reference_chain():
+    """The real LRU outputs feed packed K/V descriptors and paired copies."""
+    topk = [4, 4, -1, 7]
+    capacity = max_token = 8
+    result = lru_compact(
+        topk=topk,
+        req_id=31,
+        last_req_id=-1,
+        stable_prefix_len=max_token,
+        slot_to_token=[-1] * capacity,
+        lru_slots=list(range(capacity)),
+        max_token=max_token,
+    )
+    assert result["miss_tokens"] == [4, 4, 7]
+    assert result["miss_slots"] == [0, 1, 2]
+
+    token_size_k, token_size_v = 4, 6
+    src_k_base, src_v_base = 0, 64
+    dst_k_base, dst_v_base = 128, 192
+    memory = bytearray([0xD3] * 256)
+    for token in range(max_token):
+        for byte in range(token_size_k):
+            memory[src_k_base + token * token_size_k + byte] = (
+                token * 17 + byte * 3 + 11
+            ) % 251
+        for byte in range(token_size_v):
+            memory[src_v_base + token * token_size_v + byte] = (
+                token * 29 + byte * 5 + 97
+            ) % 251
+
+    src, dst, sizes, task_count = compute_addrs(
+        miss_count=[result["miss_count"]],
+        miss_tokens=[result["miss_tokens"] + [-1]],
+        miss_slots=[result["miss_slots"] + [-1]],
+        block_table=[list(range(4))],
+        block_size=2,
+        token_size_k=token_size_k,
+        token_size_v=token_size_v,
+        gvas_k_base=src_k_base,
+        gvas_v_base=src_v_base,
+        addr_k_base=dst_k_base,
+        addr_v_base=dst_v_base,
+        capacity=capacity,
+    )
+    assert task_count == 2 * result["miss_count"]
+    assert task_count % 2 == 0
+    sparse_copy(memory, src, dst, sizes)
+
+    for token, slot in zip(result["miss_tokens"], result["miss_slots"]):
+        actual_k = memory[
+            dst_k_base + slot * token_size_k:dst_k_base + (slot + 1) * token_size_k
+        ]
+        expected_k = memory[
+            src_k_base + token * token_size_k:src_k_base + (token + 1) * token_size_k
+        ]
+        actual_v = memory[
+            dst_v_base + slot * token_size_v:dst_v_base + (slot + 1) * token_size_v
+        ]
+        expected_v = memory[
+            src_v_base + token * token_size_v:src_v_base + (token + 1) * token_size_v
+        ]
+        assert actual_k == expected_k
+        assert actual_v == expected_v
+
+
+def test_sparse_copy_paired_task_contract_and_unaligned_ranges():
+    """SparseCopy consumes [all K][all V], so its task count is always 2N."""
+    memory = bytearray(range(80))
     expected = bytearray(memory)
     expected[32:37] = expected[1:6]
     expected[40:48] = expected[8:16]
     expected[50:53] = expected[20:23]
-    sparse_copy(memory, [1, 8, 20], [32, 40, 50], [5, 8, 3])
+    expected[60:67] = expected[24:31]
+    src_ptrs = [1, 8, 20, 24]
+    dst_ptrs = [32, 40, 50, 60]
+    lengths = [5, 8, 3, 7]
+    assert len(src_ptrs) % 2 == 0
+    sparse_copy(memory, src_ptrs, dst_ptrs, lengths)
     assert memory == expected
 
 
@@ -1075,6 +1146,46 @@ def test_fused_mixed_ub_v3_source_contract():
     assert "output=simd_staging_mte3 mte3=true" in host
 
 
+def test_sparse_kv_pipeline_source_contract():
+    """Pin the K/V pairing and same-stream device-to-device handoff contract."""
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    sparse = (operators / "acc_offload_sparse_copy.h").read_text(encoding="utf-8")
+    addrs = (
+        operators / "acc_offload_lru_resident_addrs_simt.cpp"
+    ).read_text(encoding="utf-8")
+    launch = (
+        repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp"
+    ).read_text(encoding="utf-8")
+    npu_test = (
+        repo / "test/python/acc_offload/test_simt_operators_npu.py"
+    ).read_text(encoding="utf-8")
+
+    assert "size_ = oriSize / 2;" in sparse
+    assert "uint32_t vStart = size_ + kStart;" in sparse
+    assert "*num_tokens_buffer = static_cast<int32_t>(total_valid * 2);" in addrs
+    assert "int64_t k_pos = packed_index;" in addrs
+    assert "int64_t v_pos = total_valid + packed_index;" in addrs
+    for function_name in (
+        "AccOffloadSparseCopy", "AccOffloadLruCompact",
+        "AccOffloadComputeLruResidentAddrs",
+    ):
+        function_body = launch.split(f"void {function_name}", maxsplit=1)[1].split(
+            "\n}", maxsplit=1
+        )[0]
+        assert "c10_npu::getCurrentNPUStream(devIdx)" in function_body
+        assert "stream.stream(false)" in function_body
+
+    pipeline_submit = npu_test.split(
+        "def submit_sparse_kv_pipeline", maxsplit=1
+    )[1].split("def pipeline_destination_cpu", maxsplit=1)[0]
+    assert "submit_sparse_kv_lru" in pipeline_submit
+    assert "submit_sparse_kv_addrs" in pipeline_submit
+    assert "submit_sparse_kv_copy" in pipeline_submit
+    assert ".cpu()" not in pipeline_submit
+    assert "torch.npu.synchronize()" not in pipeline_submit
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -1184,7 +1295,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
         encoding="utf-8"
     )
     assert "test_sparse_copy_registered_host_unaligned_addresses" in npu_test
-    assert "cases = [(1, 8), (1, 32), (3, 128)]" in npu_test
+    assert "cases = [(1, 8), (1, 32), (3, 128), (5, 257)]" in npu_test
+    assert "test_sparse_copy_kv_pair_contract" in npu_test
+    assert "test_sparse_copy_with_odd_task_count" not in npu_test
+    assert "test_sparse_kv_three_operator_pipeline" in npu_test
+    assert "test_sparse_kv_pipeline_duplicate_and_invalid_topk" in npu_test
+    assert "test_sparse_kv_pipeline_latency" in npu_test
+    assert "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS" in npu_test
+    assert "MF_RUN_A5_SPARSE_KV_PIPELINE" in npu_test
     assert "address + offset" in npu_test
     assert 'if self.kernel_mode == "simt_all"' in npu_test
     assert "SIMT scalar LD/ST to registered Host DVA is unsupported" in npu_test
@@ -1238,11 +1356,13 @@ if __name__ == "__main__":
     test_fused_v2_reset_fast_path_preserves_duplicate_and_invalid_semantics()
     test_fused_v2_warp_prefix_matches_stable_inclusive_scan()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
-    test_sparse_copy_handles_odd_task_count_and_unaligned_ranges()
+    test_sparse_kv_three_operator_reference_chain()
+    test_sparse_copy_paired_task_contract_and_unaligned_ranges()
     test_production_shape_oracle_is_linear_and_deterministic()
     test_production_simt_source_contract()
     test_mixed_ub_plan_source_contract()
     test_fused_mixed_ub_source_contract()
     test_fused_mixed_ub_v2_source_contract()
     test_fused_mixed_ub_v3_source_contract()
+    test_sparse_kv_pipeline_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()

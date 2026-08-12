@@ -179,6 +179,223 @@ class TestA5SimtOperators(unittest.TestCase):
         return state
 
     @staticmethod
+    def format_prefixed_latency_summary(prefix, summary):
+        return " ".join(
+            f"{prefix}_{name}_ms={summary[name]:.3f}"
+            for name in ("mean", "min", "p50", "p95", "p99", "max")
+        )
+
+    @staticmethod
+    def sparse_kv_pattern(token_count, token_bytes, salt):
+        """CPU reference with independently recognizable token/byte patterns."""
+        tokens = torch.arange(token_count, dtype=torch.int32).view(-1, 1)
+        offsets = torch.arange(token_bytes, dtype=torch.int32).view(1, -1)
+        return ((tokens * 37 + offsets * 13 + salt) % 251).to(torch.uint8)
+
+    def new_sparse_kv_pipeline_case(self, hit_count=None, direction="host_to_npu",
+                                    topk_values=None):
+        """Build real Compact -> ResidentAddrs -> SparseCopy device buffers."""
+        if direction not in {"host_to_npu", "npu_to_host"}:
+            raise ValueError(f"unsupported SparseCopy direction: {direction}")
+        if hit_count is None:
+            state = self.new_production_lru_state()
+            initial_hits = 0
+        else:
+            state = self.new_production_hit_count_state(hit_count)
+            initial_hits = hit_count
+
+        if topk_values is not None:
+            if len(topk_values) != state["topk"]:
+                raise ValueError("custom Top-K must preserve the production shape")
+            state["topk_indices"].copy_(self.npu_tensor([topk_values], torch.int32))
+
+        block_size = 16
+        token_bytes_k = 32
+        token_bytes_v = 48
+        max_num_blocks = state["max_token"] // block_size
+        block_table = torch.arange(max_num_blocks, dtype=torch.int32).view(1, -1).to(
+            self.device
+        )
+        task_capacity = 2 * state["topk"]
+        gvas_buffer = torch.zeros(task_capacity, dtype=torch.int64, device=self.device)
+        addr_buffer = torch.zeros(task_capacity, dtype=torch.int64, device=self.device)
+        size_buffer = torch.zeros(task_capacity, dtype=torch.int32, device=self.device)
+        task_count = torch.zeros(1, dtype=torch.int32, device=self.device)
+
+        source_k_cpu = self.sparse_kv_pattern(state["max_token"], token_bytes_k, 17)
+        source_v_cpu = self.sparse_kv_pattern(state["max_token"], token_bytes_v, 109)
+        sentinel = 0xD3
+        initial_dst_k = torch.full(
+            (state["capacity"], token_bytes_k), sentinel, dtype=torch.uint8
+        )
+        initial_dst_v = torch.full(
+            (state["capacity"], token_bytes_v), sentinel, dtype=torch.uint8
+        )
+        if initial_hits:
+            initial_dst_k[:initial_hits].copy_(source_k_cpu[:initial_hits])
+            initial_dst_v[:initial_hits].copy_(source_v_cpu[:initial_hits])
+
+        if direction == "host_to_npu":
+            source_k = offload.empty([source_k_cpu.numel()], dtype=torch.uint8)
+            source_v = offload.empty([source_v_cpu.numel()], dtype=torch.uint8)
+            source_k.copy_(source_k_cpu.reshape(-1))
+            source_v.copy_(source_v_cpu.reshape(-1))
+            destination_k = initial_dst_k.reshape(-1).to(self.device)
+            destination_v = initial_dst_v.reshape(-1).to(self.device)
+            source_k_base = int(offload.get_device_address(source_k))
+            source_v_base = int(offload.get_device_address(source_v))
+            destination_k_base = destination_k.data_ptr()
+            destination_v_base = destination_v.data_ptr()
+        else:
+            source_k = source_k_cpu.reshape(-1).to(self.device)
+            source_v = source_v_cpu.reshape(-1).to(self.device)
+            destination_k = offload.empty([initial_dst_k.numel()], dtype=torch.uint8)
+            destination_v = offload.empty([initial_dst_v.numel()], dtype=torch.uint8)
+            destination_k.copy_(initial_dst_k.reshape(-1))
+            destination_v.copy_(initial_dst_v.reshape(-1))
+            source_k_base = source_k.data_ptr()
+            source_v_base = source_v.data_ptr()
+            destination_k_base = int(offload.get_device_address(destination_k))
+            destination_v_base = int(offload.get_device_address(destination_v))
+
+        seed_names = (
+            "req_ids", "last_req_ids", "topk_indices", "stable_prefix",
+            "slot_to_token", "lru_slots", "current_slots", "miss_count",
+            "miss_tokens", "miss_slots", "token_mark", "token_pos", "epochs",
+        )
+        return {
+            "state": state,
+            "state_seed": {name: state[name].clone() for name in seed_names},
+            "direction": direction,
+            "block_size": block_size,
+            "token_bytes_k": token_bytes_k,
+            "token_bytes_v": token_bytes_v,
+            "max_num_blocks": max_num_blocks,
+            "block_table": block_table,
+            "gvas_buffer": gvas_buffer,
+            "addr_buffer": addr_buffer,
+            "size_buffer": size_buffer,
+            "task_count": task_count,
+            "source_k": source_k,
+            "source_v": source_v,
+            "source_k_cpu": source_k_cpu,
+            "source_v_cpu": source_v_cpu,
+            "destination_k": destination_k,
+            "destination_v": destination_v,
+            "initial_dst_k": initial_dst_k,
+            "initial_dst_v": initial_dst_v,
+            "source_k_base": source_k_base,
+            "source_v_base": source_v_base,
+            "destination_k_base": destination_k_base,
+            "destination_v_base": destination_v_base,
+        }
+
+    @staticmethod
+    def reset_sparse_kv_pipeline_case(case):
+        state = case["state"]
+        for name, seed in case["state_seed"].items():
+            state[name].copy_(seed)
+        case["gvas_buffer"].zero_()
+        case["addr_buffer"].zero_()
+        case["size_buffer"].zero_()
+        case["task_count"].zero_()
+
+    def submit_sparse_kv_lru(self, case):
+        self.assertEqual(self.run_production_lru(case["state"]), 0)
+
+    def submit_sparse_kv_addrs(self, case):
+        state = case["state"]
+        self.assertEqual(
+            offload.compute_lru_resident_addrs(
+                state["miss_count"], state["miss_tokens"], state["miss_slots"],
+                case["block_table"], case["gvas_buffer"], case["addr_buffer"],
+                case["size_buffer"], case["task_count"], case["block_size"],
+                case["token_bytes_k"], case["token_bytes_v"],
+                case["source_k_base"], case["source_v_base"],
+                case["destination_k_base"], case["destination_v_base"],
+                state["capacity"], state["num_reqs"], state["topk"],
+                case["max_num_blocks"], self.device,
+            ),
+            0,
+        )
+
+    def submit_sparse_kv_copy(self, case):
+        self.assertEqual(
+            offload.sparse_copy(
+                case["gvas_buffer"], case["addr_buffer"], case["size_buffer"],
+                case["task_count"], self.device,
+            ),
+            0,
+        )
+
+    def submit_sparse_kv_pipeline(self, case):
+        # All three wrappers submit to the current NPU stream. The device
+        # miss_count and task_count scalars flow directly to the next kernel.
+        self.submit_sparse_kv_lru(case)
+        self.submit_sparse_kv_addrs(case)
+        self.submit_sparse_kv_copy(case)
+
+    @staticmethod
+    def pipeline_destination_cpu(case, kind):
+        destination = case[f"destination_{kind}"]
+        token_bytes = case[f"token_bytes_{kind}"]
+        if destination.device.type == "npu":
+            destination = destination.cpu()
+        return destination.reshape(case["state"]["capacity"], token_bytes)
+
+    def assert_sparse_kv_pipeline_result(self, case):
+        """Validate descriptors and the final K/V bytes produced by the chain."""
+        state = case["state"]
+        miss_count = int(state["miss_count"].cpu().item())
+        task_count = int(case["task_count"].cpu().item())
+        self.assertEqual(task_count, 2 * miss_count)
+
+        miss_tokens = state["miss_tokens"][0, :miss_count].cpu().tolist()
+        miss_slots = state["miss_slots"][0, :miss_count].cpu().tolist()
+        expected_src = [
+            case["source_k_base"] + token * case["token_bytes_k"]
+            for token in miss_tokens
+        ] + [
+            case["source_v_base"] + token * case["token_bytes_v"]
+            for token in miss_tokens
+        ]
+        expected_dst = [
+            case["destination_k_base"] + slot * case["token_bytes_k"]
+            for slot in miss_slots
+        ] + [
+            case["destination_v_base"] + slot * case["token_bytes_v"]
+            for slot in miss_slots
+        ]
+        expected_sizes = (
+            [case["token_bytes_k"]] * miss_count
+            + [case["token_bytes_v"]] * miss_count
+        )
+        self.assertEqual(case["gvas_buffer"][:task_count].cpu().tolist(), expected_src)
+        self.assertEqual(case["addr_buffer"][:task_count].cpu().tolist(), expected_dst)
+        self.assertEqual(case["size_buffer"][:task_count].cpu().tolist(), expected_sizes)
+
+        topk_values = state["topk_indices"][0].cpu().tolist()
+        current_slots = state["current_slots"][0].cpu().tolist()
+        destination_k = self.pipeline_destination_cpu(case, "k")
+        destination_v = self.pipeline_destination_cpu(case, "v")
+        for position, token in enumerate(topk_values):
+            slot = current_slots[position]
+            if not 0 <= token < state["max_token"]:
+                self.assertEqual(slot, -1)
+                continue
+            self.assertGreaterEqual(slot, 0)
+            self.assertTrue(torch.equal(
+                destination_k[slot], case["source_k_cpu"][token]
+            ))
+            self.assertTrue(torch.equal(
+                destination_v[slot], case["source_v_cpu"][token]
+            ))
+
+        if miss_count == 0:
+            self.assertTrue(torch.equal(destination_k, case["initial_dst_k"]))
+            self.assertTrue(torch.equal(destination_v, case["initial_dst_v"]))
+
+    @staticmethod
     def snapshot_external_lru_state(state):
         """Copy every externally visible Compact output after NPU sync."""
         names = (
@@ -608,6 +825,151 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(miss_slots.cpu().tolist(), [[0, 1]])
         self.assertEqual(slot_to_token.cpu().tolist(), [[4, 4]])
 
+    def test_sparse_kv_three_operator_pipeline(self):
+        """Use each kernel's real device output as the next kernel's input."""
+        if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE") != "1":
+            self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE=1")
+        if self.kernel_mode != "simt_lru":
+            self.skipTest("pipeline validation requires SIMT LRU/Addrs + AIV SparseCopy")
+
+        hit_cases = (
+            ("fresh", None),
+            ("hit25", 512),
+            ("hit50", 1024),
+            ("hit75", 1536),
+            ("all_hit", 2048),
+        )
+        for direction in ("host_to_npu", "npu_to_host"):
+            for label, hit_count in hit_cases:
+                with self.subTest(direction=direction, workload=label):
+                    case = self.new_sparse_kv_pipeline_case(hit_count, direction)
+                    self.submit_sparse_kv_pipeline(case)
+                    torch.npu.synchronize()
+                    self.assert_sparse_kv_pipeline_result(case)
+                    expected_misses = 2048 if hit_count is None else 2048 - hit_count
+                    self.assertEqual(case["state"]["miss_count"].cpu().tolist(), [expected_misses])
+                    self.assertEqual(case["task_count"].cpu().tolist(), [2 * expected_misses])
+
+        print(
+            "SPARSE_KV_THREE_OPERATOR_PIPELINE_PASS "
+            "workloads=fresh,hit25,hit50,hit75,all_hit "
+            "directions=host_to_npu,npu_to_host layout=all_k_then_all_v",
+            flush=True,
+        )
+
+    def test_sparse_kv_pipeline_duplicate_and_invalid_topk(self):
+        """Exercise duplicate misses and invalid tokens through the full chain."""
+        if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE") != "1":
+            self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE=1")
+        if self.kernel_mode != "simt_lru":
+            self.skipTest("pipeline validation requires SIMT LRU/Addrs + AIV SparseCopy")
+
+        topk_values = [4, 4, -1, 4096] + list(range(100, 2144))
+        self.assertEqual(len(topk_values), 2048)
+        expected_misses = 2046
+        for direction in ("host_to_npu", "npu_to_host"):
+            with self.subTest(direction=direction):
+                case = self.new_sparse_kv_pipeline_case(
+                    None, direction, topk_values=topk_values
+                )
+                self.submit_sparse_kv_pipeline(case)
+                torch.npu.synchronize()
+                self.assert_sparse_kv_pipeline_result(case)
+                state = case["state"]
+                self.assertEqual(state["miss_count"].cpu().tolist(), [expected_misses])
+                self.assertEqual(case["task_count"].cpu().tolist(), [2 * expected_misses])
+                self.assertEqual(state["current_slots"][0, :4].cpu().tolist(), [0, 1, -1, -1])
+                self.assertEqual(state["miss_tokens"][0, :2].cpu().tolist(), [4, 4])
+
+        print(
+            "SPARSE_KV_PIPELINE_DUPLICATE_INVALID_PASS "
+            f"misses={expected_misses} tasks={2 * expected_misses}",
+            flush=True,
+        )
+
+    def test_sparse_kv_pipeline_latency(self):
+        """Report stage-sync and single-final-sync latency for the real chain."""
+        if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE_PERF") != "1":
+            self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1")
+        if self.kernel_mode != "simt_lru":
+            self.skipTest("pipeline benchmark requires SIMT LRU/Addrs + AIV SparseCopy")
+
+        repeats = int(os.getenv("MF_A5_SPARSE_KV_PIPELINE_REPEATS", "100"))
+        requested_directions = os.getenv(
+            "MF_A5_SPARSE_KV_PIPELINE_DIRECTIONS", "host_to_npu,npu_to_host"
+        )
+        directions = tuple(item.strip() for item in requested_directions.split(",") if item.strip())
+        hit_cases = (
+            ("fresh", None),
+            ("hit25", 512),
+            ("hit50", 1024),
+            ("hit75", 1536),
+            ("all_hit", 2048),
+        )
+
+        for direction in directions:
+            for label, hit_count in hit_cases:
+                case = self.new_sparse_kv_pipeline_case(hit_count, direction)
+                expected_misses = 2048 if hit_count is None else 2048 - hit_count
+                task_count = 2 * expected_misses
+                total_copy_bytes = expected_misses * (
+                    case["token_bytes_k"] + case["token_bytes_v"]
+                )
+
+                lru_latencies = []
+                addr_latencies = []
+                copy_latencies = []
+                for _ in range(repeats):
+                    self.reset_sparse_kv_pipeline_case(case)
+                    torch.npu.synchronize()  # Exclude state reset from every stage timer.
+
+                    started = time.perf_counter()
+                    self.submit_sparse_kv_lru(case)
+                    torch.npu.synchronize()
+                    lru_latencies.append((time.perf_counter() - started) * 1000.0)
+
+                    started = time.perf_counter()
+                    self.submit_sparse_kv_addrs(case)
+                    torch.npu.synchronize()
+                    addr_latencies.append((time.perf_counter() - started) * 1000.0)
+
+                    started = time.perf_counter()
+                    self.submit_sparse_kv_copy(case)
+                    torch.npu.synchronize()
+                    copy_latencies.append((time.perf_counter() - started) * 1000.0)
+
+                self.assertEqual(case["task_count"].cpu().tolist(), [task_count])
+                print(
+                    "SPARSE_KV_PIPELINE_STAGE_PERF_PASS "
+                    f"direction={direction} workload={label} repeats={repeats} "
+                    f"miss_count={expected_misses} task_count={task_count} "
+                    f"total_copy_bytes={total_copy_bytes} "
+                    f"{self.format_prefixed_latency_summary('lru', self.latency_summary(lru_latencies))} "
+                    f"{self.format_prefixed_latency_summary('addr', self.latency_summary(addr_latencies))} "
+                    f"{self.format_prefixed_latency_summary('copy', self.latency_summary(copy_latencies))}",
+                    flush=True,
+                )
+
+                pipeline_latencies = []
+                for _ in range(repeats):
+                    self.reset_sparse_kv_pipeline_case(case)
+                    torch.npu.synchronize()  # Exclude state reset from end-to-end timer.
+                    started = time.perf_counter()
+                    self.submit_sparse_kv_pipeline(case)
+                    torch.npu.synchronize()  # The only pipeline synchronization.
+                    pipeline_latencies.append((time.perf_counter() - started) * 1000.0)
+
+                self.assertEqual(case["task_count"].cpu().tolist(), [task_count])
+                self.assert_sparse_kv_pipeline_result(case)
+                print(
+                    "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS "
+                    f"direction={direction} workload={label} repeats={repeats} "
+                    f"miss_count={expected_misses} task_count={task_count} "
+                    f"total_copy_bytes={total_copy_bytes} "
+                    f"{self.format_prefixed_latency_summary('pipeline', self.latency_summary(pipeline_latencies))}",
+                    flush=True,
+                )
+
     def test_resident_addresses(self):
         miss_count = self.npu_tensor([1], torch.int32)
         miss_tokens = self.npu_tensor([[5, -1]], torch.int32)
@@ -628,15 +990,20 @@ class TestA5SimtOperators(unittest.TestCase):
         self.assertEqual(addrs.cpu().tolist()[:2], [10016, 20032])
         self.assertEqual(sizes.cpu().tolist()[:2], [8, 16])
 
-    def test_sparse_copy_with_odd_task_count(self):
-        sources = [self.npu_tensor(list(range(5)), torch.uint8),
-                   self.npu_tensor(list(range(8)), torch.uint8),
-                   self.npu_tensor(list(range(3)), torch.uint8)]
+    def test_sparse_copy_kv_pair_contract(self):
+        """SparseCopy consumes the even [all K][all V] descriptor layout."""
+        sources = [
+            self.npu_tensor(list(range(5)), torch.uint8),
+            self.npu_tensor(list(range(8)), torch.uint8),
+            self.npu_tensor(list(range(3)), torch.uint8),
+            self.npu_tensor(list(range(7)), torch.uint8),
+        ]
         destinations = [torch.zeros_like(item) for item in sources]
         src_ptrs = self.npu_tensor([item.data_ptr() for item in sources], torch.int64)
         dst_ptrs = self.npu_tensor([item.data_ptr() for item in destinations], torch.int64)
         lengths = self.npu_tensor([item.numel() for item in sources], torch.int32)
-        task_count = self.npu_tensor([3], torch.int32)
+        task_count = self.npu_tensor([len(sources)], torch.int32)
+        self.assertEqual(len(sources) % 2, 0)
 
         self.assertEqual(offload.sparse_copy(src_ptrs, dst_ptrs, lengths, task_count, self.device), 0)
         torch.npu.synchronize()
@@ -649,7 +1016,7 @@ class TestA5SimtOperators(unittest.TestCase):
                 "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
                 "validated A5/CANN environment; use simt_lru"
             )
-        sizes = [1, 7, 8, 31, 32, 33, 128, 257, 1024]
+        sizes = [1, 7, 8, 31, 32, 33, 128, 257, 1024, 2049]
         repeats = 3
         hosts = [offload.empty([size], dtype=torch.uint8).zero_() for size in sizes]
         host_device_addresses = [int(offload.get_device_address(host)) for host in hosts]
@@ -702,7 +1069,7 @@ class TestA5SimtOperators(unittest.TestCase):
                 "SIMT scalar LD/ST to registered Host DVA is unsupported in the "
                 "validated A5/CANN environment; use simt_lru"
             )
-        cases = [(1, 8), (1, 32), (3, 128)]
+        cases = [(1, 8), (1, 32), (3, 128), (5, 257)]
         repeats = 3
         guard_bytes = 5
         hosts = [
