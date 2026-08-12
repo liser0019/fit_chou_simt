@@ -1303,6 +1303,8 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "test_sparse_kv_pipeline_latency" in npu_test
     assert "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS" in npu_test
     assert "MF_RUN_A5_SPARSE_KV_PIPELINE" in npu_test
+    assert "MF_A5_SPARSE_KV_TOKEN_BYTES_K" in npu_test
+    assert "MF_A5_SPARSE_KV_TOKEN_BYTES_V" in npu_test
     assert "address + offset" in npu_test
     assert 'if self.kernel_mode == "simt_all"' in npu_test
     assert "SIMT scalar LD/ST to registered Host DVA is unsupported" in npu_test

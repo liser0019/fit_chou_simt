@@ -226,7 +226,11 @@ LruCompact -> ComputeLruResidentAddrs -> SparseCopy -> one synchronize
 Neither `miss_count` nor `task_count` is read by the Host between submissions.
 Enable the correctness chain with `MF_RUN_A5_SPARSE_KV_PIPELINE=1`. Enable the
 stage-sync and single-final-sync latency matrix with
-`MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1`.
+`MF_RUN_A5_SPARSE_KV_PIPELINE_PERF=1`. The lightweight correctness defaults are
+32 bytes per K token and 48 bytes per V token. Set
+`MF_A5_SPARSE_KV_TOKEN_BYTES_K` and `MF_A5_SPARSE_KV_TOKEN_BYTES_V` to the
+actual workload sizes for copy-bandwidth measurements; every result prints
+both sizes and the resulting total bytes.
 
 True A5/CANN testing established that the two SIMT LRU operators run, but the
 colleague-provided SIMT SparseCopy raises an invalid GM/cross-device access

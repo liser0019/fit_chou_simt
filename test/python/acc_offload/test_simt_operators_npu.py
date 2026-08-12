@@ -193,7 +193,8 @@ class TestA5SimtOperators(unittest.TestCase):
         return ((tokens * 37 + offsets * 13 + salt) % 251).to(torch.uint8)
 
     def new_sparse_kv_pipeline_case(self, hit_count=None, direction="host_to_npu",
-                                    topk_values=None):
+                                    topk_values=None, token_bytes_k=None,
+                                    token_bytes_v=None):
         """Build real Compact -> ResidentAddrs -> SparseCopy device buffers."""
         if direction not in {"host_to_npu", "npu_to_host"}:
             raise ValueError(f"unsupported SparseCopy direction: {direction}")
@@ -210,8 +211,12 @@ class TestA5SimtOperators(unittest.TestCase):
             state["topk_indices"].copy_(self.npu_tensor([topk_values], torch.int32))
 
         block_size = 16
-        token_bytes_k = 32
-        token_bytes_v = 48
+        if token_bytes_k is None:
+            token_bytes_k = int(os.getenv("MF_A5_SPARSE_KV_TOKEN_BYTES_K", "32"))
+        if token_bytes_v is None:
+            token_bytes_v = int(os.getenv("MF_A5_SPARSE_KV_TOKEN_BYTES_V", "48"))
+        if token_bytes_k <= 0 or token_bytes_v <= 0:
+            raise ValueError("K/V token byte sizes must be positive")
         max_num_blocks = state["max_token"] // block_size
         block_table = torch.arange(max_num_blocks, dtype=torch.int32).view(1, -1).to(
             self.device
@@ -943,6 +948,8 @@ class TestA5SimtOperators(unittest.TestCase):
                     "SPARSE_KV_PIPELINE_STAGE_PERF_PASS "
                     f"direction={direction} workload={label} repeats={repeats} "
                     f"miss_count={expected_misses} task_count={task_count} "
+                    f"token_bytes_k={case['token_bytes_k']} "
+                    f"token_bytes_v={case['token_bytes_v']} "
                     f"total_copy_bytes={total_copy_bytes} "
                     f"{self.format_prefixed_latency_summary('lru', self.latency_summary(lru_latencies))} "
                     f"{self.format_prefixed_latency_summary('addr', self.latency_summary(addr_latencies))} "
@@ -965,6 +972,8 @@ class TestA5SimtOperators(unittest.TestCase):
                     "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS "
                     f"direction={direction} workload={label} repeats={repeats} "
                     f"miss_count={expected_misses} task_count={task_count} "
+                    f"token_bytes_k={case['token_bytes_k']} "
+                    f"token_bytes_v={case['token_bytes_v']} "
                     f"total_copy_bytes={total_copy_bytes} "
                     f"{self.format_prefixed_latency_summary('pipeline', self.latency_summary(pipeline_latencies))}",
                     flush=True,

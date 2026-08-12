@@ -437,7 +437,10 @@ The first timing mode synchronizes after each stage and reports LRU, address,
 and copy latency separately. The end-to-end mode submits all three operations
 and synchronizes only once. State preparation and registered-memory setup are
 outside both timing intervals. Every record includes miss count, even task
-count, and copied bytes. Set
+count, K/V token byte sizes, and copied bytes. The defaults are 32/48 bytes for
+lightweight correctness. Set `MF_A5_SPARSE_KV_TOKEN_BYTES_K` and
+`MF_A5_SPARSE_KV_TOKEN_BYTES_V` to production values before drawing copy
+bandwidth conclusions. Set
 `MF_A5_SPARSE_KV_PIPELINE_DIRECTIONS=host_to_npu` or `npu_to_host` to restrict
 the default bidirectional matrix.
 
