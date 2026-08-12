@@ -85,7 +85,8 @@ case "${selected_kernel_impl}" in
             acc_offload_sparse_copy.cpp \
             acc_offload_lru_compact_mixed_ub.cpp \
             acc_offload_lru_compact_fused_ub.cpp \
-            acc_offload_lru_compact_fused_ub_v2.cpp
+            acc_offload_lru_compact_fused_ub_v2.cpp \
+            acc_offload_lru_resident_addrs_mixed_parallel.cpp
         build_device_library "${simt_kernel_library}" simt \
             acc_offload_lru_compact_simt.cpp \
             acc_offload_lru_resident_addrs_simt.cpp
@@ -147,6 +148,18 @@ esac
         echo "mixed_ub_fused_v3_mte3_dynamic_ub_bytes=172064"
         echo "mixed_ub_fused_v3_mte3_staging_bytes=57344"
         echo "mixed_ub_fused_v3_mte3_output_path=simd_staging_mte3"
+        echo "resident_addrs_backends=simt_serial,mixed_simt_parallel"
+        echo "resident_addrs_default=simt_serial"
+        echo "resident_addrs_parallel_threads=1024"
+        echo "resident_addrs_parallel_warp_size=32"
+        echo "resident_addrs_parallel_warp_count=32"
+        echo "resident_addrs_parallel_scan=warp_prefix"
+        echo "resident_addrs_parallel_input_path=simt_direct_gm"
+        echo "resident_addrs_parallel_output_path=simt_direct_gm"
+        echo "resident_addrs_parallel_duplicate_scan=false"
+        echo "resident_addrs_parallel_max_topk=2048"
+        echo "resident_addrs_parallel_num_reqs=1"
+        echo "resident_addrs_parallel_dynamic_ub_bytes=288"
     else
         echo "kernel_library=${single_kernel_library}"
     fi
@@ -172,6 +185,7 @@ if [[ "${selected_kernel_impl}" == "simt_lru" ]]; then
     has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV2Warp
     has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV3
     has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV3Mte3
+    has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrsMixedParallel
     ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsLruCompact
     ! has_exact_symbol "${output_dir}/${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs
     has_exact_symbol "${output_dir}/${simt_kernel_library}" OffloadOpsLruCompact

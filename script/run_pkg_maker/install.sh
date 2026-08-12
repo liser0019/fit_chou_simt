@@ -469,6 +469,7 @@ function try_install_extend()
             mixed_plan_source="acc_offload_lru_compact_mixed_ub.cpp"
             fused_plan_source="acc_offload_lru_compact_fused_ub.cpp"
             fused_plan_v2_source="acc_offload_lru_compact_fused_ub_v2.cpp"
+            resident_addrs_parallel_source="acc_offload_lru_resident_addrs_mixed_parallel.cpp"
             lru_compact_source="acc_offload_lru_compact_simt.cpp"
             resident_addrs_source="acc_offload_lru_resident_addrs_simt.cpp"
             sparse_copy_impl="aiv_datacopypad"
@@ -511,7 +512,8 @@ function try_install_extend()
             host_kernel_link_args="-L. -lmf_hybm_accoffload_kernel_aiv -lmf_hybm_accoffload_kernel_simt"
             if ! build_acc_offload_device_library "${aiv_kernel_library}" aiv \
                 "${sparse_copy_source}" "${mixed_plan_source}" \
-                "${fused_plan_source}" "${fused_plan_v2_source}"; then
+                "${fused_plan_source}" "${fused_plan_v2_source}" \
+                "${resident_addrs_parallel_source}"; then
                 print "ERROR" "build simt_lru AIV SparseCopy/mixed-UB device library failed."
                 exit 1
             fi
@@ -547,6 +549,7 @@ function try_install_extend()
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV2Warp ||
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV3 ||
             ! require_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompactFusedMixedUbV3Mte3 ||
+            ! require_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrsMixedParallel ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsLruCompact ||
             ! reject_device_symbol "${aiv_kernel_library}" OffloadOpsComputeLruResidentAddrs ||
             ! require_device_symbol "${simt_kernel_library}" OffloadOpsLruCompact ||
@@ -745,6 +748,18 @@ function try_install_extend()
             echo "mixed_ub_fused_v3_mte3_dynamic_ub_bytes=172064"
             echo "mixed_ub_fused_v3_mte3_staging_bytes=57344"
             echo "mixed_ub_fused_v3_mte3_output_path=simd_staging_mte3"
+            echo "resident_addrs_backends=simt_serial,mixed_simt_parallel"
+            echo "resident_addrs_default=simt_serial"
+            echo "resident_addrs_parallel_threads=1024"
+            echo "resident_addrs_parallel_warp_size=32"
+            echo "resident_addrs_parallel_warp_count=32"
+            echo "resident_addrs_parallel_scan=warp_prefix"
+            echo "resident_addrs_parallel_input_path=simt_direct_gm"
+            echo "resident_addrs_parallel_output_path=simt_direct_gm"
+            echo "resident_addrs_parallel_duplicate_scan=false"
+            echo "resident_addrs_parallel_max_topk=2048"
+            echo "resident_addrs_parallel_num_reqs=1"
+            echo "resident_addrs_parallel_dynamic_ub_bytes=288"
         else
             echo "kernel_library=${single_kernel_library}"
         fi
@@ -833,7 +848,19 @@ function try_install_extend()
             "mixed_ub_fused_v3_mte3=false" \
             "mixed_ub_fused_v3_mte3_dynamic_ub_bytes=172064" \
             "mixed_ub_fused_v3_mte3_staging_bytes=57344" \
-            "mixed_ub_fused_v3_mte3_output_path=simd_staging_mte3"; do
+            "mixed_ub_fused_v3_mte3_output_path=simd_staging_mte3" \
+            "resident_addrs_backends=simt_serial,mixed_simt_parallel" \
+            "resident_addrs_default=simt_serial" \
+            "resident_addrs_parallel_threads=1024" \
+            "resident_addrs_parallel_warp_size=32" \
+            "resident_addrs_parallel_warp_count=32" \
+            "resident_addrs_parallel_scan=warp_prefix" \
+            "resident_addrs_parallel_input_path=simt_direct_gm" \
+            "resident_addrs_parallel_output_path=simt_direct_gm" \
+            "resident_addrs_parallel_duplicate_scan=false" \
+            "resident_addrs_parallel_max_topk=2048" \
+            "resident_addrs_parallel_num_reqs=1" \
+            "resident_addrs_parallel_dynamic_ub_bytes=288"; do
             if ! grep -Fqx "${expected_manifest_line}" "${impl_info}"; then
                 print "ERROR" "acc_offload_kernel_impl.info is missing: ${expected_manifest_line}"
                 exit 1
