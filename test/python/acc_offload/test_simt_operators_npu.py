@@ -59,6 +59,7 @@ Ascend950PR/A5 上调用 device kernel 的测试入口。默认不会导入 torc
 import hashlib
 import json
 import os
+import random
 import statistics
 import time
 import unittest
@@ -414,6 +415,44 @@ class TestA5SimtOperators(unittest.TestCase):
             "destination_k_base": destination_k_base,
             "destination_v_base": destination_v_base,
         }
+
+    def new_sparse_kv_shuffled_pipeline_case(self, direction):
+        """构造 fixed-seed、非 identity resident/LRU 的 50% hit production case。
+
+        TopK token、resident slot 和完整 LRU order 分别洗牌。测试因此不再依赖
+        ``token==slot``、resident prefix 或 identity LRU 这些过于规则的巧合。
+        固定 seed 让 A5 失败可稳定复现，并保证两个 copy 方向使用同一种业务状态。
+        """
+        case = self.new_sparse_kv_pipeline_case(0, direction)
+        state = case["state"]
+        rng = random.Random(20260812)
+
+        topk_values = list(range(state["topk"]))
+        rng.shuffle(topk_values)
+        resident_tokens = topk_values[:1024]
+        resident_slots = rng.sample(range(state["capacity"]), len(resident_tokens))
+        resident = [-1] * state["capacity"]
+        for token, slot in zip(resident_tokens, resident_slots):
+            resident[slot] = token
+        lru_order = list(range(state["capacity"]))
+        rng.shuffle(lru_order)
+
+        state["topk_indices"].copy_(self.npu_tensor([topk_values], torch.int32))
+        state["slot_to_token"].copy_(self.npu_tensor([resident], torch.int32))
+        state["lru_slots"].copy_(self.npu_tensor([lru_order], torch.int32))
+
+        # 已 resident 的离散 slot 必须预装对应 token 的 K/V；其余仍保持 sentinel。
+        initial_k = case["initial_dst_k"]
+        initial_v = case["initial_dst_v"]
+        for token, slot in zip(resident_tokens, resident_slots):
+            initial_k[slot].copy_(case["source_k_cpu"][token])
+            initial_v[slot].copy_(case["source_v_cpu"][token])
+        case["destination_k"].copy_(initial_k.reshape(-1))
+        case["destination_v"].copy_(initial_v.reshape(-1))
+
+        for name in case["state_seed"]:
+            case["state_seed"][name] = state[name].clone()
+        return case
 
     @staticmethod
     def reset_sparse_kv_pipeline_case(case):
@@ -1058,6 +1097,29 @@ class TestA5SimtOperators(unittest.TestCase):
             flush=True,
         )
 
+    def test_sparse_kv_pipeline_shuffled_state(self):
+        """验证 fixed-seed shuffled TopK、离散 resident slot 和非 identity LRU。"""
+        if os.getenv("MF_RUN_A5_SPARSE_KV_PIPELINE") != "1":
+            self.skipTest("set MF_RUN_A5_SPARSE_KV_PIPELINE=1")
+        if self.kernel_mode != "simt_lru":
+            self.skipTest("pipeline validation requires SIMT LRU/Addrs + AIV SparseCopy")
+
+        for direction in ("host_to_npu", "npu_to_host"):
+            with self.subTest(direction=direction):
+                case = self.new_sparse_kv_shuffled_pipeline_case(direction)
+                self.submit_sparse_kv_pipeline(case)
+                torch.npu.synchronize()
+                self.assert_sparse_kv_pipeline_result(case)
+                self.assertEqual(case["state"]["miss_count"].cpu().tolist(), [1024])
+                self.assertEqual(case["task_count"].cpu().tolist(), [2048])
+
+        print(
+            "SPARSE_KV_PIPELINE_SHUFFLED_STATE_PASS "
+            "seed=20260812 hits=1024 misses=1024 tasks=2048 "
+            "resident_slots=shuffled lru=shuffled",
+            flush=True,
+        )
+
     def test_sparse_kv_pipeline_duplicate_and_invalid_topk(self):
         """让 duplicate miss 和 invalid token 穿过完整三算子链。
 
@@ -1110,6 +1172,9 @@ class TestA5SimtOperators(unittest.TestCase):
             self.skipTest("pipeline benchmark requires SIMT LRU/Addrs + AIV SparseCopy")
 
         repeats = int(os.getenv("MF_A5_SPARSE_KV_PIPELINE_REPEATS", "100"))
+        warmup = int(os.getenv("MF_A5_SPARSE_KV_PIPELINE_WARMUP", "10"))
+        if repeats <= 0 or warmup < 0:
+            self.fail("pipeline repeats must be positive and warmup must be non-negative")
         requested_directions = os.getenv(
             "MF_A5_SPARSE_KV_PIPELINE_DIRECTIONS", "host_to_npu,npu_to_host"
         )
@@ -1130,6 +1195,14 @@ class TestA5SimtOperators(unittest.TestCase):
                 total_copy_bytes = expected_misses * (
                     case["token_bytes_k"] + case["token_bytes_v"]
                 )
+
+                # 一次完整 pipeline warmup 同时预热三个 public launch path。每轮仍
+                # 恢复相同业务初态，warmup 的 state transition 不会泄漏到正式样本。
+                for _ in range(warmup):
+                    self.reset_sparse_kv_pipeline_case(case)
+                    torch.npu.synchronize()
+                    self.submit_sparse_kv_pipeline(case)
+                    torch.npu.synchronize()
 
                 lru_latencies = []
                 addr_latencies = []
@@ -1155,16 +1228,20 @@ class TestA5SimtOperators(unittest.TestCase):
                     copy_latencies.append((time.perf_counter() - started) * 1000.0)
 
                 self.assertEqual(case["task_count"].cpu().tolist(), [task_count])
+                lru_summary = self.latency_summary(lru_latencies)
+                addr_summary = self.latency_summary(addr_latencies)
+                copy_summary = self.latency_summary(copy_latencies)
                 print(
                     "SPARSE_KV_PIPELINE_STAGE_PERF_PASS "
-                    f"direction={direction} workload={label} repeats={repeats} "
+                    f"direction={direction} workload={label} warmup={warmup} repeats={repeats} "
+                    f"hit_count={2048 - expected_misses} "
                     f"miss_count={expected_misses} task_count={task_count} "
                     f"token_bytes_k={case['token_bytes_k']} "
                     f"token_bytes_v={case['token_bytes_v']} "
                     f"total_copy_bytes={total_copy_bytes} "
-                    f"{self.format_prefixed_latency_summary('lru', self.latency_summary(lru_latencies))} "
-                    f"{self.format_prefixed_latency_summary('addr', self.latency_summary(addr_latencies))} "
-                    f"{self.format_prefixed_latency_summary('copy', self.latency_summary(copy_latencies))}",
+                    f"{self.format_prefixed_latency_summary('lru', lru_summary)} "
+                    f"{self.format_prefixed_latency_summary('addr', addr_summary)} "
+                    f"{self.format_prefixed_latency_summary('copy', copy_summary)}",
                     flush=True,
                 )
 
@@ -1180,14 +1257,32 @@ class TestA5SimtOperators(unittest.TestCase):
 
                 self.assertEqual(case["task_count"].cpu().tolist(), [task_count])
                 self.assert_sparse_kv_pipeline_result(case)
+                pipeline_summary = self.latency_summary(pipeline_latencies)
                 print(
                     "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS "
-                    f"direction={direction} workload={label} repeats={repeats} "
+                    f"direction={direction} workload={label} warmup={warmup} repeats={repeats} "
+                    f"hit_count={2048 - expected_misses} "
                     f"miss_count={expected_misses} task_count={task_count} "
                     f"token_bytes_k={case['token_bytes_k']} "
                     f"token_bytes_v={case['token_bytes_v']} "
                     f"total_copy_bytes={total_copy_bytes} "
-                    f"{self.format_prefixed_latency_summary('pipeline', self.latency_summary(pipeline_latencies))}",
+                    f"{self.format_prefixed_latency_summary('pipeline', pipeline_summary)}",
+                    flush=True,
+                )
+
+                # stage_sum 包含三次独立 synchronize，不能解释成纯 device kernel sum。
+                # delta 仅量化“真实一次同步口径”相对“诊断三次同步口径”的差异。
+                stage_sync_sum = (
+                    lru_summary["mean"] + addr_summary["mean"] + copy_summary["mean"]
+                )
+                print(
+                    "SPARSE_KV_PIPELINE_TIMING_COMPARISON "
+                    f"direction={direction} workload={label} "
+                    f"stage_sync_sum_mean_ms={stage_sync_sum:.3f} "
+                    f"pipeline_mean_ms={pipeline_summary['mean']:.3f} "
+                    "delta_definition=pipeline_minus_stage_sync_sum "
+                    f"pipeline_minus_stage_sync_sum_ms="
+                    f"{pipeline_summary['mean'] - stage_sync_sum:.3f}",
                     flush=True,
                 )
 

@@ -1299,9 +1299,14 @@ def test_a5_build_selects_per_operator_modes_and_launch_shape():
     assert "test_sparse_copy_kv_pair_contract" in npu_test
     assert "test_sparse_copy_with_odd_task_count" not in npu_test
     assert "test_sparse_kv_three_operator_pipeline" in npu_test
+    assert "test_sparse_kv_pipeline_shuffled_state" in npu_test
     assert "test_sparse_kv_pipeline_duplicate_and_invalid_topk" in npu_test
     assert "test_sparse_kv_pipeline_latency" in npu_test
     assert "SPARSE_KV_PIPELINE_END_TO_END_PERF_PASS" in npu_test
+    assert "SPARSE_KV_PIPELINE_TIMING_COMPARISON" in npu_test
+    assert "MF_A5_SPARSE_KV_PIPELINE_WARMUP" in npu_test
+    assert "pipeline_minus_stage_sync_sum_ms" in npu_test
+    assert "random.Random(20260812)" in npu_test
     assert "MF_RUN_A5_SPARSE_KV_PIPELINE" in npu_test
     assert "MF_A5_SPARSE_KV_TOKEN_BYTES_K" in npu_test
     assert "MF_A5_SPARSE_KV_TOKEN_BYTES_V" in npu_test
