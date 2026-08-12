@@ -250,5 +250,36 @@ kernel launch; registered-Host KV Offload must use `aiv_all` or `simt_lru`.
 The randomized SIMT/AIV semantic comparison covers unique Top-K values only.
 Repeated Top-K values currently differ: SIMT deduplicates them, while the
 original AIV miss collection may retain repeated positions. The SIMT address
-kernel is also a correctness-oriented implementation whose repeated prefix
-scans require separate performance measurement at larger request counts.
+kernel is also retained as the generic serial reference.
+
+### ResidentAddrs Parallel V1
+
+In the serial SIMT implementation a lane owns a request. At production
+`num_reqs=1`, lane 0 consequently scans all 2048 misses twice while the other
+127 lanes return. The opt-in `mixed_simt_parallel` backend changes only the
+production `num_reqs=1, 0<topk<=2048` path:
+
+```text
+1024 SIMT lanes
+lane t -> miss t and miss t+1024
+single load/validation/block-table lookup per item
+two deterministic 32-lane warp-prefix scans
+stable [all K][all V] direct-GM publication
+```
+
+The two item metadata records remain in scalar registers until both scans have
+produced the final valid count; otherwise the V half cannot know its base
+without rereading the input. A 288-byte dynamic UB contains only 32 warp
+totals, 32 warp bases, and aligned control. Inactive lanes contribute a zero
+flag but never return before `asc_syncthreads()`. Other shapes explicitly fall
+back to the unchanged `simt_serial` implementation.
+
+Select the experiment in a fresh process with:
+
+```bash
+export MF_LRU_RESIDENT_ADDRS_IMPL=mixed_simt_parallel
+```
+
+The default remains `simt_serial` until A5 Bisheng correctness and performance
+are confirmed. LRU Compact, SparseCopy, registered Host DVA, and the public ABI
+are unchanged.

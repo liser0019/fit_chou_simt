@@ -491,6 +491,46 @@ contains no per-task Host callback or D2H scalar round trip. `RunOpApiV2` still
 contributes normal framework dispatch cost; only A5 timing/profiling can
 quantify any implicit runtime overhead beyond the explicit source path.
 
+### ResidentAddrs Parallel V1 validation
+
+`mixed_simt_parallel` is an opt-in production-shape backend. Its 1024-lane
+mixed VF performs one validation pass and two stable warp-prefix scans; the
+generic pure-SIMT implementation remains `simt_serial`. Because the selector is
+cached per process, run the same boundary matrix in two fresh processes and
+compare `oracle_sha256`:
+
+```bash
+for backend in simt_serial mixed_simt_parallel; do
+  MF_RUN_A5_SIMT_TESTS=1 \
+  MF_RUN_A5_RESIDENT_ADDRS_MATRIX=1 \
+  MF_LRU_RESIDENT_ADDRS_IMPL=${backend} \
+  python3 test/python/acc_offload/test_simt_operators_npu.py \
+    TestA5SimtOperators.test_resident_addresses_parallel_boundary_matrix -v
+done
+```
+
+The matrix covers 0/1, warp boundaries 31/32/33, 512, tile boundaries
+1023/1024/1025, 1536, and 2047/2048, with duplicate tokens, shuffled slots,
+non-identity block table, and interleaved invalid token/slot/block entries.
+
+Run the isolated 1000-repeat A/B similarly:
+
+```bash
+MF_RUN_A5_SIMT_TESTS=1 \
+MF_RUN_A5_RESIDENT_ADDRS_PERF=1 \
+MF_A5_RESIDENT_ADDRS_WARMUP=10 \
+MF_A5_RESIDENT_ADDRS_REPEATS=1000 \
+MF_LRU_RESIDENT_ADDRS_IMPL=mixed_simt_parallel \
+python3 test/python/acc_offload/test_simt_operators_npu.py \
+  TestA5SimtOperators.test_resident_addresses_production_performance -v
+```
+
+Finally rerun the existing bidirectional three-operator pipeline with
+`MF_LRU_COMPACT_PLAN_IMPL=mixed_ub_fused_v3` and
+`MF_LRU_RESIDENT_ADDRS_IMPL=mixed_simt_parallel`. Production logs must contain
+`[RESIDENT_ADDRS_IMPL] backend=mixed_simt_parallel` and no
+`[RESIDENT_ADDRS_FALLBACK]`; a fallback timing is not a Parallel V1 result.
+
 ### vLLM regression checklist
 
 The A5 V3 integration milestone has observed all of the following in one

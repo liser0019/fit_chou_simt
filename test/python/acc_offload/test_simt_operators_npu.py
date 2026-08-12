@@ -1290,6 +1290,190 @@ class TestA5SimtOperators(unittest.TestCase):
     # 第三组：ResidentAddrs 与 SparseCopy 的独立边界/契约测试
     # ======================================================================
 
+    def new_resident_addrs_matrix_case(self, count, include_invalid=True):
+        """构造 production topk=2048 的可复现 Addr 独立测试输入。
+
+        token、slot 和 block table 都不是 identity；可选的 invalid 交错同时覆盖
+        token/slot 越界和 ``block_table=-1``。输出用不同 sentinel 填充，既能验证
+        packed 前缀，也能发现 task_count 之外的意外写入。
+        """
+        topk, capacity, block_size, max_num_blocks = 2048, 4096, 128, 33
+        rng = random.Random(20260812)
+        tokens = [rng.randrange(0, 4096) for _ in range(topk)]
+        slots = list(range(topk))
+        rng.shuffle(slots)
+        # duplicate 本身合法且不得去重；这些位置还覆盖 32/1024 两类边界。
+        for index, token in ((0, 5), (31, 5), (32, 7), (1023, 9),
+                             (1024, 9), (2047, 11)):
+            tokens[index] = token
+        block_table_values = list(range(max_num_blocks))
+        rng.shuffle(block_table_values)
+        if include_invalid:
+            tokens[17] = -1
+            tokens[513] = max_num_blocks * block_size
+            slots[33] = -1
+            slots[1025] = capacity
+            invalid_block_id = 3
+            block_table_values[invalid_block_id] = -1
+            tokens[65] = invalid_block_id * block_size + 1
+
+        return {
+            "count": count,
+            "topk": topk,
+            "capacity": capacity,
+            "block_size": block_size,
+            "max_num_blocks": max_num_blocks,
+            "token_bytes_k": 1024,
+            "token_bytes_v": 128,
+            "gvas_k_base": 1_000_000,
+            "gvas_v_base": 2_000_000,
+            "addr_k_base": 3_000_000,
+            "addr_v_base": 4_000_000,
+            "tokens_cpu": tokens,
+            "slots_cpu": slots,
+            "block_table_cpu": block_table_values,
+            "miss_count": self.npu_tensor([count], torch.int32),
+            "miss_tokens": self.npu_tensor([tokens], torch.int32),
+            "miss_slots": self.npu_tensor([slots], torch.int32),
+            "block_table": self.npu_tensor([block_table_values], torch.int32),
+            "gvas": torch.full((2 * topk,), -101, dtype=torch.int64,
+                               device=self.device),
+            "addrs": torch.full((2 * topk,), -202, dtype=torch.int64,
+                                device=self.device),
+            "sizes": torch.full((2 * topk,), -303, dtype=torch.int32,
+                                device=self.device),
+            "task_count": self.npu_tensor([-1], torch.int32),
+        }
+
+    @staticmethod
+    def expected_resident_addrs(case):
+        """按 serial contract 计算 stable ``[all K][all V]`` oracle。"""
+        valid = []
+        count = max(0, min(case["count"], case["topk"]))
+        for index in range(count):
+            token = case["tokens_cpu"][index]
+            slot = case["slots_cpu"][index]
+            if token < 0 or slot < 0 or slot >= case["capacity"]:
+                continue
+            block_id, offset = divmod(token, case["block_size"])
+            if block_id < 0 or block_id >= case["max_num_blocks"]:
+                continue
+            block_index = case["block_table_cpu"][block_id]
+            if block_index < 0:
+                continue
+            valid.append((slot, block_index, offset))
+
+        src_k, src_v, dst_k, dst_v = [], [], [], []
+        for slot, block_index, offset in valid:
+            src_k.append(
+                case["gvas_k_base"]
+                + block_index * case["block_size"] * case["token_bytes_k"]
+                + offset * case["token_bytes_k"]
+            )
+            src_v.append(
+                case["gvas_v_base"]
+                + block_index * case["block_size"] * case["token_bytes_v"]
+                + offset * case["token_bytes_v"]
+            )
+            dst_k.append(case["addr_k_base"] + slot * case["token_bytes_k"])
+            dst_v.append(case["addr_v_base"] + slot * case["token_bytes_v"])
+        total = len(valid)
+        return {
+            "gvas": src_k + src_v,
+            "addrs": dst_k + dst_v,
+            "sizes": ([case["token_bytes_k"]] * total
+                      + [case["token_bytes_v"]] * total),
+            "task_count": 2 * total,
+            "valid_count": total,
+        }
+
+    def submit_resident_addrs_case(self, case):
+        """只提交 Addr 公共 ABI；具体 serial/parallel 由进程 selector 决定。"""
+        self.assertEqual(
+            offload.compute_lru_resident_addrs(
+                case["miss_count"], case["miss_tokens"], case["miss_slots"],
+                case["block_table"], case["gvas"], case["addrs"],
+                case["sizes"], case["task_count"], case["block_size"],
+                case["token_bytes_k"], case["token_bytes_v"],
+                case["gvas_k_base"], case["gvas_v_base"],
+                case["addr_k_base"], case["addr_v_base"], case["capacity"],
+                1, case["topk"], case["max_num_blocks"], self.device,
+            ),
+            0,
+        )
+
+    def assert_resident_addrs_case(self, case):
+        """逐元素比对 oracle，并确认 packed 区域之后的 sentinel 未被写。"""
+        expected = self.expected_resident_addrs(case)
+        tasks = int(case["task_count"].cpu().item())
+        self.assertEqual(tasks, expected["task_count"])
+        self.assertEqual(case["gvas"][:tasks].cpu().tolist(), expected["gvas"])
+        self.assertEqual(case["addrs"][:tasks].cpu().tolist(), expected["addrs"])
+        self.assertEqual(case["sizes"][:tasks].cpu().tolist(), expected["sizes"])
+        self.assertTrue(torch.all(case["gvas"][tasks:] == -101).item())
+        self.assertTrue(torch.all(case["addrs"][tasks:] == -202).item())
+        self.assertTrue(torch.all(case["sizes"][tasks:] == -303).item())
+        return expected
+
+    def test_resident_addresses_parallel_boundary_matrix(self):
+        """跨 warp/tile 边界验证 stable filter、duplicate 和 invalid contract。
+
+        selector 在进程内缓存，因此 serial 与 parallel 应分别启动本测试，再比较
+        最后一行 digest；二者也都会逐元素对同一个 CPU oracle 做完整断言。
+        """
+        if os.getenv("MF_RUN_A5_RESIDENT_ADDRS_MATRIX") != "1":
+            self.skipTest("set MF_RUN_A5_RESIDENT_ADDRS_MATRIX=1")
+        counts = (0, 1, 31, 32, 33, 511, 512, 513, 1023, 1024,
+                  1025, 1536, 2047, 2048)
+        digest = hashlib.sha256()
+        for count in counts:
+            case = self.new_resident_addrs_matrix_case(count)
+            self.submit_resident_addrs_case(case)
+            torch.npu.synchronize()
+            expected = self.assert_resident_addrs_case(case)
+            digest.update(json.dumps(expected, sort_keys=True).encode("utf-8"))
+        print(
+            "RESIDENT_ADDRS_BOUNDARY_MATRIX_PASS "
+            f"backend={os.getenv('MF_LRU_RESIDENT_ADDRS_IMPL', 'simt_serial')} "
+            f"cases={len(counts)} oracle_sha256={digest.hexdigest()}",
+            flush=True,
+        )
+
+    def test_resident_addresses_production_performance(self):
+        """production topk 下测 0/512/1024/1536/2048 miss submit+sync。"""
+        if os.getenv("MF_RUN_A5_RESIDENT_ADDRS_PERF") != "1":
+            self.skipTest("set MF_RUN_A5_RESIDENT_ADDRS_PERF=1")
+        warmup = int(os.getenv("MF_A5_RESIDENT_ADDRS_WARMUP", "10"))
+        repeats = int(os.getenv("MF_A5_RESIDENT_ADDRS_REPEATS", "1000"))
+        if warmup < 0 or repeats <= 0:
+            self.fail("ResidentAddrs warmup must be >=0 and repeats must be >0")
+        backend = os.getenv("MF_LRU_RESIDENT_ADDRS_IMPL", "simt_serial")
+        for count in (0, 512, 1024, 1536, 2048):
+            case = self.new_resident_addrs_matrix_case(
+                count, include_invalid=False
+            )
+            expected = self.expected_resident_addrs(case)
+            for _ in range(warmup):
+                self.submit_resident_addrs_case(case)
+                torch.npu.synchronize()
+            latencies = []
+            for _ in range(repeats):
+                started = time.perf_counter()
+                self.submit_resident_addrs_case(case)
+                torch.npu.synchronize()
+                latencies.append((time.perf_counter() - started) * 1000.0)
+            self.assert_resident_addrs_case(case)
+            summary = self.latency_summary(latencies)
+            print(
+                "RESIDENT_ADDRS_PERF_PASS "
+                f"backend={backend} threads="
+                f"{'1024' if backend == 'mixed_simt_parallel' else '128'} "
+                f"miss_count={count} valid_count={expected['valid_count']} "
+                f"task_count={expected['task_count']} "
+                f"{self.format_latency_summary(summary)}",
+                flush=True,
+            )
+
     def test_resident_addresses(self):
         """小尺寸手算 ResidentAddrs 的 K/V 地址、长度和偶数 task_count。
 

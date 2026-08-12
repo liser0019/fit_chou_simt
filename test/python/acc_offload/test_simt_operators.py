@@ -411,6 +411,73 @@ def compute_addrs(miss_count, miss_tokens, miss_slots, block_table, block_size, 
     return src_k + src_v, dst_k + dst_v, size_k + size_v, len(valid) * 2
 
 
+def parallel_two_tile_compute_addrs(
+        miss_count, miss_tokens, miss_slots, block_table, block_size,
+        token_size_k, token_size_v, gvas_k_base, gvas_v_base,
+        addr_k_base, addr_v_base, capacity, threads=1024):
+    """CPU model of Parallel V1: load once, two stable tile scans, publish.
+
+    The model intentionally supports only one row and at most two 1024-item
+    tiles, exactly matching the experimental shape gate.  Keeping both tiles'
+    metadata until ``total_valid`` is known pins the ``[all K][all V]`` ABI.
+    """
+    assert len(miss_count) == 1
+    assert len(miss_tokens) == len(miss_slots) == len(block_table) == 1
+    topk = len(miss_tokens[0])
+    assert topk <= 2 * threads
+    count = max(0, min(miss_count[0], topk))
+    max_blocks = len(block_table[0])
+    metadata = []
+    for index in range(2 * threads):
+        valid = False
+        item = None
+        if index < count and block_size > 0:
+            token = miss_tokens[0][index]
+            slot = miss_slots[0][index]
+            if 0 <= slot < capacity and token >= 0:
+                block_id, offset = divmod(token, block_size)
+                if 0 <= block_id < max_blocks:
+                    physical_block = block_table[0][block_id]
+                    if physical_block >= 0:
+                        valid = True
+                        item = (slot, physical_block, offset)
+        metadata.append((valid, item))
+
+    flags0 = [int(metadata[index][0]) for index in range(threads)]
+    flags1 = [int(metadata[threads + index][0]) for index in range(threads)]
+    inclusive0, _ = warp_pair_prefix_model(flags0, [0] * threads)
+    inclusive1, _ = warp_pair_prefix_model(flags1, [0] * threads)
+    total0 = inclusive0[-1]
+    total1 = inclusive1[-1]
+    total_valid = total0 + total1
+
+    packed = [None] * total_valid
+    for lane in range(threads):
+        if flags0[lane]:
+            packed[inclusive0[lane] - 1] = metadata[lane][1]
+        if flags1[lane]:
+            packed[total0 + inclusive1[lane] - 1] = metadata[threads + lane][1]
+
+    src_k, src_v, dst_k, dst_v = [], [], [], []
+    for slot, physical_block, offset in packed:
+        src_k.append(
+            gvas_k_base + physical_block * block_size * token_size_k
+            + offset * token_size_k
+        )
+        src_v.append(
+            gvas_v_base + physical_block * block_size * token_size_v
+            + offset * token_size_v
+        )
+        dst_k.append(addr_k_base + slot * token_size_k)
+        dst_v.append(addr_v_base + slot * token_size_v)
+    return (
+        src_k + src_v,
+        dst_k + dst_v,
+        [token_size_k] * total_valid + [token_size_v] * total_valid,
+        total_valid * 2,
+    )
+
+
 def sparse_copy(memory, src_ptrs, dst_ptrs, lengths):
     for src, dst, length in zip(src_ptrs, dst_ptrs, lengths):
         memory[dst:dst + length] = memory[src:src + length]
@@ -633,6 +700,36 @@ def test_address_generation_is_packed_and_filters_invalid_descriptors():
                    20000 + 2 * 16, 20000 + 5 * 16]
     assert sizes == [8, 8, 16, 16]
     assert count == 4
+
+
+def test_parallel_two_tile_address_generation_matches_serial_reference():
+    """Parallel V1 preserves stable filtering at warp and tile boundaries."""
+    rng = random.Random(20260812)
+    boundary_counts = (
+        0, 1, 31, 32, 33, 511, 512, 513, 1023, 1024, 1025,
+        1536, 2047, 2048,
+    )
+    for count in boundary_counts:
+        topk = 2048
+        tokens = [rng.randrange(-2, 4200) for _ in range(topk)]
+        slots = [rng.randrange(-2, 4100) for _ in range(topk)]
+        # Pin duplicates and valid/invalid entries around both important cuts.
+        for index, token in ((0, 5), (31, 5), (32, 7), (1023, 9),
+                             (1024, 9), (2047, 11)):
+            tokens[index] = token
+            slots[index] = index % 4096
+        table = list(range(33))
+        rng.shuffle(table)
+        table[3] = -1
+        kwargs = dict(
+            miss_count=[count], miss_tokens=[tokens], miss_slots=[slots],
+            block_table=[table], block_size=128, token_size_k=1024,
+            token_size_v=128, gvas_k_base=100000, gvas_v_base=200000,
+            addr_k_base=300000, addr_v_base=400000, capacity=4096,
+        )
+        expected = compute_addrs(**kwargs)
+        actual = parallel_two_tile_compute_addrs(**kwargs)
+        assert actual == expected
 
 
 def test_sparse_kv_three_operator_reference_chain():
@@ -1186,6 +1283,56 @@ def test_sparse_kv_pipeline_source_contract():
     assert "torch.npu.synchronize()" not in pipeline_submit
 
 
+def test_resident_addrs_parallel_v1_source_contract():
+    """Pin the isolated mixed symbol, convergent scans and serial fallback."""
+    repo = Path(__file__).resolve().parents[3]
+    operators = repo / "src/acc_offload/csrc/operators"
+    source = (
+        operators / "acc_offload_lru_resident_addrs_mixed_parallel.cpp"
+    ).read_text(encoding="utf-8")
+    header = (
+        operators / "acc_offload_lru_resident_addrs_mixed_parallel.h"
+    ).read_text(encoding="utf-8")
+    host = (
+        repo / "src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp"
+    ).read_text(encoding="utf-8")
+    build = (repo / "script/build_acc_offload_simt.sh").read_text(
+        encoding="utf-8"
+    )
+    install = (repo / "script/run_pkg_maker/install.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert "RESIDENT_ADDRS_THREADS = 1024" in source
+    assert "RESIDENT_ADDRS_WARP_SIZE = 32" in source
+    assert "RESIDENT_ADDRS_DYNAMIC_UB_BYTES == 288U" in source
+    assert "__simt_callee__ __aicore__ inline int32_t WarpExclusiveScan1024" in source
+    assert "asc_shfl_up(" in source and "asc_syncthreads();" in source
+    assert "index1" in source and "+ RESIDENT_ADDRS_THREADS" in source
+    assert "int32_t token0 = missTokens[index0]" in source
+    assert "int32_t token1 = missTokens[index1]" in source
+    assert source.count("missTokens[index0]") == 1
+    assert source.count("missTokens[index1]") == 1
+    assert "rank1 = total0 + rank1Local" in source
+    assert "vPos = static_cast<int64_t>(totalValid) + rank" in source
+    assert "totalValid * 2" in source
+    assert "atomicAdd" not in source and "asc_atomic_add" not in source
+    vf_body = source.split("ResidentAddrsParallelVf(", maxsplit=1)[1].split(
+        "} // namespace", maxsplit=1
+    )[0]
+    assert "return;" not in vf_body
+    symbol = "OffloadOpsComputeLruResidentAddrsMixedParallel"
+    assert symbol in source and symbol in header and symbol in host
+    assert "MF_LRU_RESIDENT_ADDRS_IMPL" in host
+    assert 'std::strcmp(value, "mixed_simt_parallel")' in host
+    assert "IsResidentAddrsParallelShape" in host
+    assert "LogResidentAddrsFallbackOnce" in host
+    for packaging in (build, install):
+        assert "acc_offload_lru_resident_addrs_mixed_parallel.cpp" in packaging
+        assert symbol in packaging
+        assert "resident_addrs_parallel_dynamic_ub_bytes=288" in packaging
+
+
 def test_a5_build_selects_per_operator_modes_and_launch_shape():
     repo = Path(__file__).resolve().parents[3]
     install = (repo / "script/run_pkg_maker/install.sh").read_text(encoding="utf-8")
@@ -1363,6 +1510,7 @@ if __name__ == "__main__":
     test_fused_v2_reset_fast_path_preserves_duplicate_and_invalid_semantics()
     test_fused_v2_warp_prefix_matches_stable_inclusive_scan()
     test_address_generation_is_packed_and_filters_invalid_descriptors()
+    test_parallel_two_tile_address_generation_matches_serial_reference()
     test_sparse_kv_three_operator_reference_chain()
     test_sparse_copy_paired_task_contract_and_unaligned_ranges()
     test_production_shape_oracle_is_linear_and_deterministic()
@@ -1372,4 +1520,5 @@ if __name__ == "__main__":
     test_fused_mixed_ub_v2_source_contract()
     test_fused_mixed_ub_v3_source_contract()
     test_sparse_kv_pipeline_source_contract()
+    test_resident_addrs_parallel_v1_source_contract()
     test_a5_build_selects_per_operator_modes_and_launch_shape()
